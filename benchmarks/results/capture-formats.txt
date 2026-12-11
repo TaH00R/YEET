@@ -1,0 +1,54 @@
+
+Benchmarking PNG DEFAULT...
+
+========== PNG DEFAULT ==========
+Resolution: 1840x1053
+Frames: 100
+Focus verification: 3.976 ms
+Capture subprocess: 106.690 ms
+Image decoding:     16.021 ms
+Encoded frame size: 0.796 MiB
+Mean:   126.687 ms
+Min:    121.066 ms
+P50:    125.895 ms
+P95:    130.003 ms
+P99:    138.862 ms
+Max:    169.276 ms
+Stddev: 5.042 ms
+Estimated FPS: 7.893
+
+Benchmarking PNG LEVEL 0...
+
+========== PNG LEVEL 0 ==========
+Resolution: 1840x1053
+Frames: 100
+Focus verification: 3.910 ms
+Capture subprocess: 18.877 ms
+Image decoding:     2.411 ms
+Encoded frame size: 5.553 MiB
+Mean:   25.198 ms
+Min:    22.256 ms
+P50:    24.401 ms
+P95:    29.442 ms
+P99:    36.143 ms
+Max:    36.255 ms
+Stddev: 2.351 ms
+Estimated FPS: 39.685
+
+Benchmarking PPM...
+
+========== PPM ==========
+Resolution: 1840x1053
+Frames: 100
+Focus verification: 3.783 ms
+Capture subprocess: 19.984 ms
+Image decoding:     2.203 ms
+Encoded frame size: 5.543 MiB
+Mean:   25.969 ms
+Min:    22.123 ms
+P50:    25.338 ms
+P95:    30.296 ms
+P99:    31.329 ms
+Max:    31.478 ms
+Stddev: 2.342 ms
+Estimated FPS: 38.507

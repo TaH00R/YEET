@@ -1,0 +1,21 @@
+Warming up...
+Benchmarking...
+
+========== YEET CAPTURE BENCHMARK ==========
+Backend: grim + PNG + OpenCV
+Resolution: 1840x1053
+Warmup frames: 10
+Measured frames: 100
+Frame memory: 5.54 MiB
+
+Min:    121.133 ms
+Mean:   125.980 ms
+P50:    125.926 ms
+P95:    129.816 ms
+P99:    130.484 ms
+Max:    131.244 ms
+Stddev: 2.170 ms
+
+Total duration: 12.598 s
+Sustained FPS:  7.938
+============================================

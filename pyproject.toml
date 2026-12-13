@@ -1,10 +1,10 @@
 [project]
 name = "yeet"
 version = "0.1.0"
-description = "Add your description here"
+description = "Yet Another Engine for Estimating Trajectories"
 readme = "README.md"
 authors = [
-    { name = "TaH00R", email = "bgmiseason002@gmail.com" }
+    { name = "TaH00R", email = "rrafi960@gmail.com" }
 ]
 requires-python = ">=3.12,<3.13"
 dependencies = [

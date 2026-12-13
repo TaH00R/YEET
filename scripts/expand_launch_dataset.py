@@ -52,9 +52,7 @@ def main():
     root = Path("data/launches")
 
     experiments = [
-        (distance, angle)
-        for distance in (40, 45, 50, 55)
-        for angle in (30, 45, 60)
+        (distance, angle) for distance in (40, 45, 50, 55) for angle in (30, 45, 60)
     ]
 
     completed = []

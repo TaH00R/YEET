@@ -39,6 +39,9 @@ Thumbs.db
 
 data/*
 !data/.gitkeep
+data/launches/
+data/targeted/
+data/targeting_benchmark/
 
 models/*
 !models/.gitkeep

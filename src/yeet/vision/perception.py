@@ -1,0 +1,177 @@
+from collections.abc import Mapping
+from typing import Protocol
+
+import numpy as np
+
+from yeet.vision.adapters import (
+    adapt_bird,
+    adapt_pig,
+    adapt_slingshot,
+    resolve_species,
+)
+from yeet.vision.colors import bgr_to_hsv_opencv
+from yeet.vision.detectors.birds import BirdDetector
+from yeet.vision.detectors.pigs import PigDetector
+from yeet.vision.detectors.slingshot import (
+    SlingshotDetection,
+    find_loaded_bird,
+)
+from yeet.world.abilities import BirdAbility, BirdSpecies
+from yeet.world.entities import BirdStatus
+from yeet.world.geometry import FrameSize
+from yeet.world.state import (
+    ObservationCoverage,
+    PerceptionCoverage,
+    WorldPhase,
+    WorldState,
+)
+
+
+class SlingshotLocator(Protocol):
+    def detect(
+        self,
+        image: np.ndarray,
+    ) -> SlingshotDetection | None: ...
+
+
+class PerceptionEngine:
+    def __init__(
+        self,
+        slingshot_detector: SlingshotLocator,
+        bird_detector: BirdDetector | None = None,
+        pig_detector: PigDetector | None = None,
+    ) -> None:
+        self.slingshot_detector = slingshot_detector
+
+        self.bird_detector = (
+            bird_detector if bird_detector is not None else BirdDetector()
+        )
+
+        self.pig_detector = pig_detector if pig_detector is not None else PigDetector()
+
+    def analyze(
+        self,
+        image: np.ndarray,
+        *,
+        frame_id: int,
+        timestamp: float,
+        phase: WorldPhase = WorldPhase.UNKNOWN,
+        score: int | None = None,
+        high_score: int | None = None,
+        known_slingshot: SlingshotDetection | None = None,
+        standard_rules: bool = False,
+        ability_overrides: Mapping[BirdSpecies, BirdAbility] | None = None,
+    ) -> WorldState:
+        if (
+            not isinstance(image, np.ndarray)
+            or image.ndim != 3
+            or image.shape[2] != 3
+            or image.dtype != np.uint8
+            or image.size == 0
+        ):
+            raise ValueError("Expected a nonempty uint8 BGR image")
+
+        height, width = image.shape[:2]
+
+        frame_size = FrameSize(
+            width=int(width),
+            height=int(height),
+        )
+
+        if phase not in (
+            WorldPhase.PLAYING,
+            WorldPhase.UNKNOWN,
+        ):
+            return WorldState(
+                frame_id=frame_id,
+                timestamp=timestamp,
+                frame_size=frame_size,
+                phase=phase,
+                score=score,
+                high_score=high_score,
+            )
+
+        hsv = bgr_to_hsv_opencv(image)
+
+        bird_result = self.bird_detector.detect_hsv(hsv)
+        pig_result = self.pig_detector.detect_hsv(hsv)
+
+        slingshot_detection = known_slingshot
+        reused = known_slingshot is not None
+
+        if slingshot_detection is None:
+            slingshot_detection = self.slingshot_detector.detect(image)
+
+        slingshot = None
+        loaded_detection = None
+
+        if slingshot_detection is not None:
+            slingshot = adapt_slingshot(
+                slingshot_detection,
+                reused=reused,
+            )
+
+            if not frame_size.contains(slingshot.anchor):
+                raise ValueError("Slingshot anchor outside frame")
+
+            if slingshot.bbox.clip(frame_size) != slingshot.bbox:
+                raise ValueError("Slingshot bounding box outside frame")
+
+            loaded_detection = find_loaded_bird(
+                slingshot_detection,
+                bird_result.detections,
+            )
+
+        overrides = ability_overrides if ability_overrides is not None else {}
+
+        birds = []
+
+        for entity_id, detection in enumerate(
+            bird_result.detections,
+            start=1,
+        ):
+            species = resolve_species(detection.kind)
+
+            status = (
+                BirdStatus.LOADED
+                if detection is loaded_detection
+                else BirdStatus.UNKNOWN
+            )
+
+            birds.append(
+                adapt_bird(
+                    detection,
+                    entity_id,
+                    status=status,
+                    ability_override=overrides.get(species),
+                    standard_rules=standard_rules,
+                )
+            )
+
+        pigs = tuple(
+            adapt_pig(
+                detection,
+                entity_id,
+            )
+            for entity_id, detection in enumerate(
+                pig_result.detections,
+                start=len(birds) + 1,
+            )
+        )
+
+        return WorldState(
+            frame_id=frame_id,
+            timestamp=timestamp,
+            frame_size=frame_size,
+            phase=phase,
+            birds=tuple(birds),
+            pigs=pigs,
+            slingshot=slingshot,
+            score=score,
+            high_score=high_score,
+            coverage=PerceptionCoverage(
+                birds=ObservationCoverage.PARTIAL,
+                pigs=ObservationCoverage.PARTIAL,
+                blocks=ObservationCoverage.UNOBSERVED,
+            ),
+        )

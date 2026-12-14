@@ -138,41 +138,83 @@ def _collision_time(
     box: CollisionBox,
     duration: float,
 ) -> float | None:
-    origin = projectile.origin
-    velocity = projectile.velocity
+    ox = projectile.origin.x
+    oy = projectile.origin.y
+    vx = projectile.velocity.x
+    vy = projectile.velocity.y
+    gravity = projectile.gravity
+    acceleration = -0.5 * gravity
 
-    if box.contains(origin):
+    xmin = box.minimum.x
+    xmax = box.maximum.x
+    ymin = box.minimum.y
+    ymax = box.maximum.y
+
+    tolerance = 1e-8
+
+    left = xmin - tolerance
+    right = xmax + tolerance
+    bottom = ymin - tolerance
+    top = ymax + tolerance
+
+    if left <= ox <= right and bottom <= oy <= top:
         return 0.0
+
+    if vx == 0:
+        if not left <= ox <= right:
+            return None
+
+        start = 0.0
+        end = duration
+    else:
+        t1 = (left - ox) / vx
+        t2 = (right - ox) / vx
+
+        start = max(0.0, min(t1, t2))
+        end = min(duration, max(t1, t2))
+
+        if start > end:
+            return None
+
+    y_start = oy + vy * start + acceleration * start**2
+
+    y_end = oy + vy * end + acceleration * end**2
+
+    minimum_y = min(y_start, y_end)
+    maximum_y = max(y_start, y_end)
+
+    apex = vy / gravity
+
+    if start < apex < end:
+        y_apex = oy + vy * apex + acceleration * apex**2
+
+        maximum_y = max(maximum_y, y_apex)
+
+    if maximum_y < bottom or minimum_y > top:
+        return None
 
     candidates = {0.0, duration}
 
-    if velocity.x != 0:
-        candidates.add((box.minimum.x - origin.x) / velocity.x)
+    if vx != 0:
+        candidates.add((xmin - ox) / vx)
+        candidates.add((xmax - ox) / vx)
 
-        candidates.add((box.maximum.x - origin.x) / velocity.x)
+    candidates.update(_quadratic_roots(acceleration, vy, oy - ymin))
 
-    for boundary in (
-        box.minimum.y,
-        box.maximum.y,
-    ):
-        candidates.update(
-            _quadratic_roots(
-                -0.5 * projectile.gravity,
-                velocity.y,
-                origin.y - boundary,
-            )
-        )
+    candidates.update(_quadratic_roots(acceleration, vy, oy - ymax))
 
     for time in sorted(candidates):
-        if not isfinite(time):
+        if not isfinite(time) or not 0 <= time <= duration:
             continue
 
-        if not 0 <= time <= duration:
+        x = ox + vx * time
+
+        if not left <= x <= right:
             continue
 
-        position = projectile.position_at(time)
+        y = oy + vy * time + acceleration * time**2
 
-        if box.contains(position):
+        if bottom <= y <= top:
             return time
 
     return None
@@ -330,3 +372,84 @@ def all_collisions(
             key=lambda item: item.time,
         )
     )
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class CollisionScene:
+    obstacles: tuple[CollisionBox, ...]
+    expanded_obstacles: tuple[CollisionBox, ...]
+    radius: float
+
+    def __init__(
+        self,
+        obstacles: Sequence[CollisionBox],
+        radius: float = 0,
+    ):
+        _validate_query(0, radius)
+
+        original = tuple(obstacles)
+
+        expanded = (
+            tuple(box.expanded(radius) for box in original) if radius > 0 else original
+        )
+
+        object.__setattr__(self, "obstacles", original)
+        object.__setattr__(self, "expanded_obstacles", expanded)
+        object.__setattr__(self, "radius", radius)
+
+    def first_collision(
+        self,
+        projectile: Projectile,
+        duration: float,
+        broad_phase: bool = True,
+    ) -> Collision | None:
+        _validate_query(duration, self.radius)
+
+        if not self.obstacles:
+            return None
+
+        bounds = (
+            trajectory_bounds(
+                projectile,
+                duration,
+            ).expanded(self.radius + 1e-8)
+            if broad_phase
+            else None
+        )
+
+        closest_obstacle = None
+        closest_time = duration
+
+        for original, expanded in zip(
+            self.obstacles,
+            self.expanded_obstacles,
+            strict=True,
+        ):
+            if bounds is not None and not overlaps(
+                bounds,
+                original,
+            ):
+                continue
+
+            time = _collision_time(
+                projectile,
+                expanded,
+                closest_time,
+            )
+
+            if time is None:
+                continue
+
+            if closest_obstacle is None or time < closest_time:
+                closest_obstacle = original
+                closest_time = time
+
+        if closest_obstacle is None:
+            return None
+
+        return Collision(
+            obstacle=closest_obstacle,
+            time=closest_time,
+            position=projectile.position_at(closest_time),
+            velocity=projectile.velocity_at(closest_time),
+        )

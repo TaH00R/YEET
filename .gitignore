@@ -74,3 +74,4 @@ tensorboard/
 *.apk
 *.zip
 *.tar.gz
+*.prof

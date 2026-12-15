@@ -1,0 +1,169 @@
+from dataclasses import dataclass
+from math import isfinite
+
+from yeet.physics.collision import CollisionScene
+from yeet.physics.collision_coordinates import to_collision_box
+from yeet.physics.launch_model import LaunchModel
+from yeet.physics.shot_planner import (
+    LaunchPositionModel,
+    ShotDomain,
+)
+from yeet.physics.support_graph import SupportGraph
+from yeet.physics.trajectory_search import (
+    SearchConfig,
+    search_trajectories,
+)
+from yeet.planning.candidate import ShotCandidate
+from yeet.planning.evaluation import (
+    DEFAULT_EVALUATION_CONFIG,
+    EvaluationConfig,
+    ShotEvaluation,
+)
+from yeet.planning.ranking import RankingResult, rank_shots
+from yeet.planning.trajectory_adapter import (
+    trajectory_to_candidate,
+)
+from yeet.world.geometry import SlingshotCoordinates
+
+DEFAULT_SEARCH_CONFIG = SearchConfig(
+    coarse_step=4.0,
+    refinement_steps=(1.0, 0.2),
+    beam_width=4,
+    max_results=3,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class PlanningResult:
+    ranking: RankingResult
+    searched_targets: int
+    reachable_targets: int
+    evaluated_trajectories: int
+    blocked_trajectories: int
+    generated_candidates: int
+
+    @property
+    def best(self) -> ShotEvaluation | None:
+        return self.ranking.best
+
+    @property
+    def productive(self) -> bool:
+        return self.best is not None and self.best.reward > 0
+
+
+def plan_level(
+    graph: SupportGraph,
+    coordinates: SlingshotCoordinates,
+    launch_model: LaunchModel,
+    position_model: LaunchPositionModel,
+    gravity: float,
+    ground_y: float,
+    projectile_mass: float,
+    radius: float = 0,
+    domain: ShotDomain | None = None,
+    search_config: SearchConfig = DEFAULT_SEARCH_CONFIG,
+    evaluation_config: EvaluationConfig = DEFAULT_EVALUATION_CONFIG,
+) -> PlanningResult:
+    if not isfinite(gravity) or gravity <= 0:
+        raise ValueError("Invalid gravity")
+
+    if not isfinite(ground_y):
+        raise ValueError("Invalid ground position")
+
+    if not isfinite(radius) or radius < 0:
+        raise ValueError("Invalid bird radius")
+
+    if not isfinite(projectile_mass) or projectile_mass <= 0:
+        raise ValueError("Invalid projectile mass")
+
+    boxes = {
+        identifier: to_collision_box(
+            str(identifier),
+            entity.bbox,
+            coordinates,
+        )
+        for identifier, entity in sorted(graph.entities.items())
+    }
+
+    scene = CollisionScene(
+        tuple(boxes.values()),
+        radius,
+    )
+
+    candidates: list[ShotCandidate] = []
+
+    seen: set[tuple[float, float]] = set()
+
+    searched_targets = 0
+    reachable_targets = 0
+    evaluated_trajectories = 0
+    blocked_trajectories = 0
+
+    for identifier, entity in sorted(graph.entities.items()):
+        if identifier in graph.indestructible:
+            continue
+
+        searched_targets += 1
+
+        target = coordinates.to_relative(entity.bbox.center)
+
+        obstacles = tuple(
+            box for obstacle_id, box in boxes.items() if obstacle_id != identifier
+        )
+
+        result = search_trajectories(
+            target=target,
+            launch_model=launch_model,
+            position_model=position_model,
+            gravity=gravity,
+            obstacles=obstacles,
+            radius=radius,
+            domain=domain,
+            config=search_config,
+        )
+
+        evaluated_trajectories += result.evaluated
+        blocked_trajectories += result.blocked
+
+        if result.reachable:
+            reachable_targets += 1
+
+        for trajectory in result.candidates:
+            key = (
+                round(trajectory.plan.distance, 10),
+                round(trajectory.plan.angle, 10),
+            )
+
+            if key in seen:
+                continue
+
+            seen.add(key)
+
+            candidate = trajectory_to_candidate(
+                candidate_id=len(candidates),
+                trajectory=trajectory,
+                scene=scene,
+                projectile_mass=projectile_mass,
+            )
+
+            if not candidate.has_target:
+                continue
+
+            candidates.append(candidate)
+
+    ranking = rank_shots(
+        graph=graph,
+        candidates=candidates,
+        ground_y=ground_y,
+        gravity=gravity,
+        config=evaluation_config,
+    )
+
+    return PlanningResult(
+        ranking=ranking,
+        searched_targets=searched_targets,
+        reachable_targets=reachable_targets,
+        evaluated_trajectories=evaluated_trajectories,
+        blocked_trajectories=blocked_trajectories,
+        generated_candidates=len(candidates),
+    )

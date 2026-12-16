@@ -384,3 +384,56 @@ def test_completion_marker_disappearance_resets_stability():
 
     assert result.elapsed_seconds >= 3.0
     assert result.consecutive_stable >= 6
+
+
+def test_transient_victory_detection_failure():
+    clock = FakeClock()
+    frame = make_frame(2)
+
+    samples = 0
+
+    def is_victory(_):
+        nonlocal samples
+
+        samples += 1
+
+        return samples not in (4, 5, 6)
+
+    result = ResultStabilizer().wait(
+        lambda: frame,
+        is_victory=is_victory,
+        is_complete=lambda _: True,
+        clock=clock,
+        sleeper=clock.sleep,
+    )
+
+    assert result.consecutive_stable >= 6
+    assert result.samples >= 10
+
+
+def test_persistent_victory_detection_failure():
+    clock = FakeClock()
+    frame = make_frame(2)
+
+    config = ResultStabilityConfig(
+        max_missing_frames=2,
+    )
+
+    with pytest.raises(RuntimeError):
+        ResultStabilizer(config).wait(
+            lambda: frame,
+            is_victory=lambda _: False,
+            clock=clock,
+            sleeper=clock.sleep,
+        )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [-1, -5, 1.5, True],
+)
+def test_invalid_missing_frame_budget(value):
+    with pytest.raises(ValueError):
+        ResultStabilityConfig(
+            max_missing_frames=value,
+        )

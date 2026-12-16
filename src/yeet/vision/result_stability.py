@@ -17,6 +17,7 @@ class ResultStabilityConfig:
     pixel_threshold: int = 12
     max_changed_ratio: float = 0.002
     min_star_coverage: float = 0.10
+    max_missing_frames: int = 4
 
     def __post_init__(self) -> None:
         values = (
@@ -38,6 +39,9 @@ class ResultStabilityConfig:
 
         if self.poll_interval <= 0:
             raise ValueError("Invalid polling interval")
+
+        if type(self.max_missing_frames) is not int or self.max_missing_frames < 0:
+            raise ValueError("Invalid missing frame budget")
 
         if self.stable_frames < 2:
             raise ValueError("Invalid stable frame count")
@@ -178,6 +182,7 @@ class ResultStabilizer:
         previous = None
         stable = 0
         samples = 0
+        missing = 0
 
         while clock() < deadline:
             frame = capture()
@@ -185,7 +190,23 @@ class ResultStabilizer:
             samples += 1
 
             if not is_victory(frame):
-                raise RuntimeError("Victory screen disappeared during stabilization")
+                missing += 1
+                stable = 0
+                previous = None
+
+                if missing > config.max_missing_frames:
+                    raise RuntimeError(
+                        "Victory screen disappeared during stabilization"
+                    )
+
+                remaining = deadline - clock()
+
+                if remaining > 0:
+                    sleeper(min(config.poll_interval, remaining))
+
+                continue
+
+            missing = 0
 
             coverage = star_coverages(frame)
 

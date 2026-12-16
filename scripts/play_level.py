@@ -26,6 +26,7 @@ from yeet.control.game import GameController
 from yeet.control.launch_recording import record_controlled_launch
 from yeet.control.session import GameSession
 from yeet.control.timed_mouse import TimedMouseController
+from yeet.control.view_calibration import ViewCalibration
 from yeet.planning.world_planner import (
     WorldPlanner,
     WorldPlannerConfig,
@@ -34,8 +35,13 @@ from yeet.vision.block_pipeline import BlockPipeline
 from yeet.vision.detectors.adaptive_slingshot import (
     AdaptiveSlingshotDetector,
 )
+from yeet.vision.outcome import OutcomeEvaluator
 from yeet.vision.perception import PerceptionEngine
+from yeet.vision.result_completion import ResultCompletionDetector
+from yeet.vision.result_stability import ResultStabilizer
+from yeet.vision.score import ScoreRecognizer
 from yeet.vision.stability import SceneStabilizer
+from yeet.vision.stars import StarRecognizer
 from yeet.vision.state import GameState, GameStateDetector
 from yeet.world.state import WorldPhase
 
@@ -201,6 +207,76 @@ def analyze(engine, frame, frame_id):
     return state
 
 
+def prepare_calibrated_scene(
+    session,
+    engine_factory,
+    calibration,
+    *,
+    frame_id,
+    timeout,
+    attempts,
+):
+    if attempts <= 0:
+        raise ValueError("Invalid recovery attempt count")
+
+    for attempt in range(1, attempts + 1):
+        print(f"Camera preparation attempt: {attempt}/{attempts}")
+
+        prepared = session.prepare_scene(timeout=timeout)
+
+        frame = prepared.frame
+
+        height, width = frame.shape[:2]
+
+        if not calibration.matches_resolution(width, height):
+            raise RuntimeError("Live resolution differs from calibrated resolution")
+
+        engine = engine_factory()
+
+        state = analyze(
+            engine,
+            frame,
+            frame_id=frame_id,
+        )
+
+        if state.slingshot is None:
+            print("Slingshot unavailable; recovering camera")
+            continue
+
+        if state.slingshot.reused:
+            print("Reused slingshot rejected")
+            continue
+
+        if not calibration.matches_scale(state.slingshot.scale):
+            print(f"Unexpected scale: {state.slingshot.scale:.4f}; recovering camera")
+            continue
+
+        visual_anchor = state.slingshot.anchor
+
+        x, y = calibration.corrected_anchor(
+            visual_anchor.x,
+            visual_anchor.y,
+        )
+
+        control_anchor = type(visual_anchor)(x, y)
+
+        state = replace(
+            state,
+            slingshot=replace(
+                state.slingshot,
+                anchor=control_anchor,
+            ),
+        )
+
+        print(f"Visual anchor: {visual_anchor}")
+        print(f"Calibrated anchor: {control_anchor}")
+        print("Camera calibration verified")
+
+        return prepared, state
+
+    raise RuntimeError("Unable to restore calibrated gameplay view")
+
+
 def main():
     parser = argparse.ArgumentParser()
 
@@ -294,7 +370,25 @@ def main():
         "--anchor-offset",
         nargs=2,
         type=float,
-        default=(0.0, 0.0),
+        default=(0.0, 7.5),
+    )
+
+    parser.add_argument(
+        "--camera-attempts",
+        type=int,
+        default=3,
+    )
+
+    parser.add_argument(
+        "--outcome-timeout",
+        type=float,
+        default=30.0,
+    )
+
+    parser.add_argument(
+        "--digit-templates",
+        type=Path,
+        default=Path("data/calibration/score_digits/train"),
     )
 
     args = parser.parse_args()
@@ -316,7 +410,23 @@ def main():
         domain,
     ) = load_models(args.calibration)
 
-    engine = create_perception(args)
+    calibration = ViewCalibration(
+        width=args.expected_size[0],
+        height=args.expected_size[1],
+        scale=args.expected_sling_scale,
+        scale_tolerance=args.scale_tolerance,
+        anchor_offset_x=args.anchor_offset[0],
+        anchor_offset_y=args.anchor_offset[1],
+    )
+
+    if args.camera_attempts <= 0:
+        parser.error("Camera attempts must be positive")
+
+    if not isfinite(args.outcome_timeout) or args.outcome_timeout <= 0:
+        parser.error("Invalid outcome timeout")
+
+    def engine_factory():
+        return create_perception(args)
 
     planner = WorldPlanner(
         launch_model=launch_model,
@@ -334,70 +444,59 @@ def main():
 
     window, mouse, session = create_session(args)
 
+    detector = session.game.detector
+
+    if any(
+        template is None
+        for template in (
+            detector.victory_template,
+            detector.defeat_template,
+            detector.transition_template,
+        )
+    ):
+        raise RuntimeError("Required game-state templates missing")
+
+    completion = ResultCompletionDetector(args.templates / "result_best.png")
+
+    evaluator = OutcomeEvaluator(
+        detector=detector,
+        completion=completion,
+        stars=StarRecognizer(),
+        score=ScoreRecognizer.from_directory(args.digit_templates),
+    )
+
+    print("Outcome recognition initialized")
+
     print("\n========== SCENE PREPARATION ==========")
     print("Focusing, resuming and zooming out...", flush=True)
 
-    prepared = session.prepare_scene(
+    prepared, state = prepare_calibrated_scene(
+        session,
+        engine_factory,
+        calibration,
+        frame_id=1,
         timeout=args.prepare_timeout,
+        attempts=args.camera_attempts,
     )
 
     frame = prepared.frame
-
     height, width = frame.shape[:2]
 
     print(f"Resolution: {width}x{height}")
     print(f"Preparation stability: {prepared.elapsed_seconds:.3f}s")
     print(f"Stable frames: {prepared.consecutive_stable}")
 
-    if (width, height) != tuple(args.expected_size):
-        raise RuntimeError("Live resolution differs from calibrated resolution")
-
     verify_window(window)
 
     args.output.mkdir(parents=True)
 
-    save_image(
-        args.output / "before.png",
-        frame,
-    )
-
-    state = analyze(engine, frame, frame_id=1)
+    save_image(args.output / "before.png", frame)
 
     if not state.ready_to_plan:
         raise RuntimeError("World is not ready for planning")
 
-    if state.slingshot is None:
-        raise RuntimeError("Slingshot unavailable")
-
     if state.loaded_bird is None:
         raise RuntimeError("Loaded bird unavailable")
-
-    scale_error = abs(state.slingshot.scale / args.expected_sling_scale - 1)
-
-    if scale_error > args.scale_tolerance:
-        raise RuntimeError("Slingshot scale differs from calibration")
-
-    visual_anchor = state.slingshot.anchor
-
-    control_anchor = type(visual_anchor)(
-        visual_anchor.x + args.anchor_offset[0],
-        visual_anchor.y + args.anchor_offset[1],
-    )
-
-    if not state.frame_size.contains(control_anchor):
-        raise RuntimeError("Corrected anchor outside frame")
-
-    state = replace(
-        state,
-        slingshot=replace(
-            state.slingshot,
-            anchor=control_anchor,
-        ),
-    )
-
-    print(f"Visual anchor: {visual_anchor}")
-    print(f"Calibrated anchor: {control_anchor}")
-    print(f"Anchor correction: {args.anchor_offset}")
 
     ground_y = estimate_ground(state)
 
@@ -478,6 +577,7 @@ def main():
         "considered_blocks": len(result.considered_blocks),
         "planning_ms": planning_ms,
         "executed": False,
+        "level_result": None,
         "shot": {
             "target_id": shot.target_id,
             "distance": shot.pullback_distance,
@@ -582,25 +682,137 @@ def main():
 
     print(f"Game state: {detection.state.value}")
 
-    if detection.state is GameState.PLAYING and report["settled"]:
-        updated = analyze(
-            engine,
-            after,
-            frame_id=2,
-        )
+    save_report()
 
-        report["post_shot"] = {
-            "birds": len(updated.birds),
-            "pigs": len(updated.pigs),
-            "blocks": len(updated.blocks),
-        }
-
-        print(f"Observed pig count: {len(state.pigs)} -> {len(updated.pigs)}")
-
-        print(f"Observed block count: {len(state.blocks)} -> {len(updated.blocks)}")
+    if not report["settled"]:
+        print("Scene unstable; further gameplay blocked")
 
     else:
-        print("Post-shot world requires further verification")
+        try:
+            outcome = session.wait_for_outcome(
+                timeout=args.outcome_timeout,
+                transition_seen=(detection.state is GameState.TRANSITION),
+            )
+
+            report["outcome_state"] = outcome.state.value
+
+            print(f"Resolved outcome: {outcome.state.value}")
+
+            if outcome.state.terminal:
+                final = session.game.capture()
+
+                save_image(
+                    args.output / "result_initial.png",
+                    final,
+                )
+
+                if outcome.state is GameState.VICTORY:
+                    print("Waiting for results animation...")
+
+                    def log_result_sample(
+                        _frame,
+                        elapsed,
+                        coverage,
+                        ratio,
+                        stable,
+                    ):
+                        values = ", ".join(f"{value:.2%}" for value in coverage)
+
+                        print(
+                            f"Results: {elapsed:.2f}s | "
+                            f"Stars: [{values}] | "
+                            f"Changed: {ratio:.3%} | "
+                            f"Stable: {stable}"
+                        )
+
+                    stabilized = ResultStabilizer().wait(
+                        session.game.capture,
+                        is_victory=lambda frame: (
+                            session.game.detector.detect(frame).state
+                            is GameState.VICTORY
+                        ),
+                        on_sample=log_result_sample,
+                        is_complete=completion.detected,
+                    )
+
+                    final = stabilized.frame
+
+                    report["result_stability"] = {
+                        "elapsed_seconds": stabilized.elapsed_seconds,
+                        "samples": stabilized.samples,
+                        "consecutive_stable": stabilized.consecutive_stable,
+                        "changed_ratio": stabilized.changed_ratio,
+                        "star_coverages": stabilized.star_coverages,
+                    }
+
+                    print("Victory results stabilized")
+
+                save_image(
+                    args.output / "result.png",
+                    final,
+                )
+
+                evaluated = evaluator.evaluate(
+                    final,
+                    stabilized=outcome.state is GameState.VICTORY,
+                )
+
+                if evaluated.state is not outcome.state:
+                    raise RuntimeError("Terminal state changed during evaluation")
+
+                report["level_result"] = evaluated.to_dict()
+
+                print("\n========== LEVEL RESULT ==========")
+                print(f"State: {evaluated.state.value}")
+                print(f"Complete: {evaluated.complete}")
+                print(f"Stars: {evaluated.stars}")
+                print(f"Score: {evaluated.score}")
+                print(f"Score confidence: {evaluated.score_confidence}")
+                print(f"Mastered: {evaluated.mastered}")
+                print(f"Recommended action: {evaluated.action.value}")
+                print(f"Reason: {evaluated.reason}")
+
+                save_report()
+
+            elif outcome.state is GameState.PLAYING:
+                print("Restoring calibrated camera")
+
+                recovered, updated = prepare_calibrated_scene(
+                    session,
+                    engine_factory,
+                    calibration,
+                    frame_id=2,
+                    timeout=args.prepare_timeout,
+                    attempts=args.camera_attempts,
+                )
+
+                save_image(
+                    args.output / "recovered.png",
+                    recovered.frame,
+                )
+
+                report["post_shot"] = {
+                    "birds": len(updated.birds),
+                    "pigs": len(updated.pigs),
+                    "blocks": len(updated.blocks),
+                    "ready_to_plan": updated.ready_to_plan,
+                    "slingshot_scale": updated.slingshot.scale,
+                }
+
+                print(f"Observed pig count: {len(state.pigs)} -> {len(updated.pigs)}")
+
+                print(
+                    f"Observed block count: "
+                    f"{len(state.blocks)} -> {len(updated.blocks)}"
+                )
+
+            else:
+                print("Post-shot game is paused")
+
+        except (RuntimeError, TimeoutError, ValueError) as error:
+            report["level_result"] = None
+            report["recovery_error"] = str(error)
+            print(f"Post-shot recovery stopped: {error}")
 
     save_report()
 

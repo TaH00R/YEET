@@ -75,3 +75,13 @@ tensorboard/
 *.zip
 *.tar.gz
 *.prof
+
+!data/templates/
+data/templates/*
+!data/templates/*.png
+
+!data/calibration/
+data/calibration/*
+!data/calibration/score_digits/
+data/calibration/score_digits/*
+!data/calibration/score_digits/train/

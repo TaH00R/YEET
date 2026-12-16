@@ -23,10 +23,12 @@ from yeet.control.coordinates import (
     Point,
 )
 from yeet.control.game import GameController
-from yeet.control.launch_recording import record_controlled_launch
+from yeet.control.launch_recording import execute_launch, record_controlled_launch
 from yeet.control.session import GameSession
 from yeet.control.timed_mouse import TimedMouseController
 from yeet.control.view_calibration import ViewCalibration
+from yeet.planning.adaptive import adaptive_plan
+from yeet.planning.experience import ShotExperience
 from yeet.planning.world_planner import (
     WorldPlanner,
     WorldPlannerConfig,
@@ -215,6 +217,8 @@ def prepare_calibrated_scene(
     frame_id,
     timeout,
     attempts,
+    expected_anchor=None,
+    anchor_tolerance=8.0,
 ):
     if attempts <= 0:
         raise ValueError("Invalid recovery attempt count")
@@ -259,6 +263,16 @@ def prepare_calibrated_scene(
         )
 
         control_anchor = type(visual_anchor)(x, y)
+
+        if expected_anchor is not None:
+            anchor_error = hypot(
+                control_anchor.x - expected_anchor[0],
+                control_anchor.y - expected_anchor[1],
+            )
+
+            if anchor_error > anchor_tolerance:
+                print(f"Anchor drift: {anchor_error:.3f} px; recovering camera")
+                continue
 
         state = replace(
             state,
@@ -328,7 +342,7 @@ def main():
     parser.add_argument(
         "--scale-tolerance",
         type=float,
-        default=0.10,
+        default=0.03,
     )
 
     parser.add_argument(
@@ -376,7 +390,7 @@ def main():
     parser.add_argument(
         "--camera-attempts",
         type=int,
-        default=3,
+        default=6,
     )
 
     parser.add_argument(
@@ -391,7 +405,54 @@ def main():
         default=Path("data/calibration/score_digits/train"),
     )
 
+    parser.add_argument(
+        "--record-flight",
+        action="store_true",
+    )
+
+    parser.add_argument(
+        "--shot-rank",
+        type=int,
+        default=0,
+    )
+
+    parser.add_argument(
+        "--exclude-shot",
+        nargs=2,
+        type=float,
+        action="append",
+        default=[],
+    )
+
+    parser.add_argument(
+        "--experience",
+        type=Path,
+    )
+
+    parser.add_argument(
+        "--expected-anchor",
+        type=float,
+        nargs=2,
+    )
+
+    parser.add_argument(
+        "--anchor-tolerance",
+        type=float,
+        default=8.0,
+    )
+
     args = parser.parse_args()
+
+    if not isfinite(args.anchor_tolerance) or args.anchor_tolerance <= 0:
+        parser.error("Invalid anchor tolerance")
+
+    if args.expected_anchor is not None and not all(
+        isfinite(value) for value in args.expected_anchor
+    ):
+        parser.error("Invalid expected anchor")
+
+    if args.shot_rank < 0:
+        parser.error("Shot rank must be non-negative")
 
     if args.output.exists():
         parser.error("Output directory already exists")
@@ -477,6 +538,8 @@ def main():
         frame_id=1,
         timeout=args.prepare_timeout,
         attempts=args.camera_attempts,
+        expected_anchor=args.expected_anchor,
+        anchor_tolerance=args.anchor_tolerance,
     )
 
     frame = prepared.frame
@@ -520,10 +583,57 @@ def main():
     print(f"Planning: {planning_ms:.3f} ms")
     print(f"Productive: {result.productive}")
 
-    best = result.best
+    if not hasattr(result.planning.ranking, "evaluations"):
+        raise RuntimeError("Planner ranking interface has changed")
 
-    if best is None or not result.productive:
-        raise RuntimeError("No productive shot available")
+    experiences = ()
+
+    if args.experience is not None:
+        experiences = tuple(
+            ShotExperience(**item)
+            for item in json.loads(args.experience.read_text(encoding="utf-8"))
+        )
+
+    if experiences:
+        best = adaptive_plan(
+            state,
+            result,
+            planner,
+            experiences,
+            args.exclude_shot,
+        )
+
+        if best is None:
+            raise RuntimeError("Adaptive strategy pool exhausted")
+
+        print("Strategy: adaptive")
+
+    else:
+        productive = []
+
+        for evaluation in result.planning.ranking.evaluations:
+            if evaluation.reward <= 0:
+                continue
+
+            candidate = evaluation.candidate
+
+            duplicate = any(
+                abs(candidate.pullback_distance - distance) <= 1.0
+                and abs(candidate.pullback_angle - angle) <= 1.0
+                for distance, angle in args.exclude_shot
+            )
+
+            if not duplicate:
+                productive.append(evaluation)
+
+        print(f"Available strategies: {len(productive)}")
+
+        if args.shot_rank >= len(productive):
+            raise RuntimeError("No unexplored productive shot available")
+
+        best = productive[args.shot_rank]
+
+        print(f"Selected strategy rank: {args.shot_rank}")
 
     shot = best.candidate
 
@@ -577,6 +687,8 @@ def main():
         "considered_blocks": len(result.considered_blocks),
         "planning_ms": planning_ms,
         "executed": False,
+        "adaptive": bool(experiences),
+        "experience_count": len(experiences),
         "level_result": None,
         "shot": {
             "target_id": shot.target_id,
@@ -628,31 +740,53 @@ def main():
 
     print("\n========== EXECUTING SHOT ==========", flush=True)
 
-    recording = record_controlled_launch(
-        mouse=mouse,
-        capture=session.game.capture,
-        anchor=anchor,
-        release=release,
-        output=args.output / "flight",
-        duration=args.record_duration,
-        fps=args.record_fps,
-    )
+    if args.record_flight:
+        recording = record_controlled_launch(
+            mouse=mouse,
+            capture=session.game.capture,
+            anchor=anchor,
+            release=release,
+            output=args.output / "flight",
+            duration=args.record_duration,
+            fps=args.record_fps,
+        )
+
+        report["flight_recording"] = recording
+        report["release_timestamp_ns"] = recording["release_timestamp_ns"]
+        report["release_latency_ms"] = recording["release_latency_ms"]
+
+    else:
+        launch_started = perf_counter()
+
+        event = execute_launch(
+            mouse,
+            anchor,
+            release,
+            delay=0.0,
+        )
+
+        report["flight_recording"] = None
+        report["release_timestamp_ns"] = event.timestamp_ns
+        report["release_latency_ms"] = event.duration_ms
+        report["release_uncertainty_ms"] = event.uncertainty_ms
+        report["launch_ms"] = (perf_counter() - launch_started) * 1000
 
     report["executed"] = True
-    report["flight_recording"] = recording
-    report["release_timestamp_ns"] = recording["release_timestamp_ns"]
-    report["release_latency_ms"] = recording["release_latency_ms"]
+    report["record_flight"] = args.record_flight
+    report["strategy_rank"] = args.shot_rank
 
     save_report()
 
     print("Bird launched!")
-    print("\n========== FLIGHT RECORDING ==========")
-    print(f"Frames: {recording['frames']}")
-    print(f"FPS: {recording['fps']:.3f}")
-    print(f"Duration: {recording['duration']:.3f}s")
-    print(f"Release time: {recording['release_time']:.6f}s")
-    print(f"Capture median: {recording['median_capture_ms']:.3f} ms")
-    print(f"Memory: {recording['memory_bytes'] / 2**20:.2f} MiB")
+
+    if not args.record_flight:
+        print("Lightweight execution: flight recording disabled")
+
+        wait_time = max(3.0, shot.flight_time + 2.0)
+
+        print(f"Initial flight observation wait: {wait_time:.3f}s")
+
+        sleep(wait_time)
 
     print("\n========== POST-SHOT OBSERVATION ==========")
 

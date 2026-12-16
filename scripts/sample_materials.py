@@ -5,7 +5,6 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-
 MATERIALS = {
     ord("1"): "wood",
     ord("2"): "stone",
@@ -59,9 +58,7 @@ def main():
             parents=True,
             exist_ok=True,
         )
-        args.output.write_text(
-            json.dumps(samples, indent=2)
-        )
+        args.output.write_text(json.dumps(samples, indent=2))
 
     def render():
         nonlocal image, hsv
@@ -86,15 +83,9 @@ def main():
                 2,
             )
 
-        label = (
-            f"{paths[index].stem} | "
-            f"{material.upper()} | "
-            f"Samples: {len(samples)}"
-        )
+        label = f"{paths[index].stem} | {material.upper()} | Samples: {len(samples)}"
 
-        cv2.rectangle(
-            display, (0, 0), (850, 45), (0, 0, 0), -1
-        )
+        cv2.rectangle(display, (0, 0), (850, 45), (0, 0, 0), -1)
 
         cv2.putText(
             display,
@@ -118,8 +109,8 @@ def main():
             return
 
         patch = hsv[
-            max(0, y - 2):min(height, y + 3),
-            max(0, x - 2):min(width, x + 3),
+            max(0, y - 2) : min(height, y + 3),
+            max(0, x - 2) : min(width, x + 3),
         ]
 
         sample = {
@@ -135,10 +126,7 @@ def main():
         samples.append(sample)
 
         print(
-            f"{material:12s} "
-            f"({x:4d}, {y:4d}) "
-            f"HSV={sample['hsv']} "
-            f"RGB={sample['rgb']}"
+            f"{material:12s} ({x:4d}, {y:4d}) HSV={sample['hsv']} RGB={sample['rgb']}"
         )
 
         save()
@@ -177,11 +165,7 @@ def main():
     print("\n========== MATERIAL STATISTICS ==========")
 
     for name in MATERIALS.values():
-        selected = [
-            sample["hsv"]
-            for sample in samples
-            if sample["material"] == name
-        ]
+        selected = [sample["hsv"] for sample in samples if sample["material"] == name]
 
         if not selected:
             continue

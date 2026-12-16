@@ -9,6 +9,7 @@ from yeet.vision.adapters import (
     adapt_slingshot,
     resolve_species,
 )
+from yeet.vision.block_pipeline import BlockPipeline
 from yeet.vision.colors import bgr_to_hsv_opencv
 from yeet.vision.detectors.birds import BirdDetector
 from yeet.vision.detectors.pigs import PigDetector
@@ -40,6 +41,7 @@ class PerceptionEngine:
         slingshot_detector: SlingshotLocator,
         bird_detector: BirdDetector | None = None,
         pig_detector: PigDetector | None = None,
+        block_pipeline: BlockPipeline | None = None,
     ) -> None:
         self.slingshot_detector = slingshot_detector
 
@@ -48,6 +50,8 @@ class PerceptionEngine:
         )
 
         self.pig_detector = pig_detector if pig_detector is not None else PigDetector()
+
+        self.block_pipeline = block_pipeline
 
     def analyze(
         self,
@@ -60,7 +64,11 @@ class PerceptionEngine:
         high_score: int | None = None,
         known_slingshot: SlingshotDetection | None = None,
         standard_rules: bool = False,
-        ability_overrides: Mapping[BirdSpecies, BirdAbility] | None = None,
+        ability_overrides: Mapping[
+            BirdSpecies,
+            BirdAbility,
+        ]
+        | None = None,
     ) -> WorldState:
         if (
             not isinstance(image, np.ndarray)
@@ -149,15 +157,34 @@ class PerceptionEngine:
             )
 
         pigs = tuple(
-            adapt_pig(
-                detection,
-                entity_id,
-            )
+            adapt_pig(detection, entity_id)
             for entity_id, detection in enumerate(
                 pig_result.detections,
                 start=len(birds) + 1,
             )
         )
+
+        blocks = ()
+        block_coverage = ObservationCoverage.UNOBSERVED
+
+        if self.block_pipeline is not None:
+            exclusions = [bird.bbox for bird in birds]
+
+            exclusions.extend(pig.bbox for pig in pigs)
+
+            if slingshot is not None:
+                exclusions.append(slingshot.bbox)
+
+            result = self.block_pipeline.detect(
+                image,
+                hsv=hsv,
+                exclusions=tuple(exclusions),
+                start_id=len(birds) + len(pigs) + 1,
+            )
+
+            blocks = result.blocks
+
+            block_coverage = ObservationCoverage.PARTIAL
 
         return WorldState(
             frame_id=frame_id,
@@ -166,12 +193,13 @@ class PerceptionEngine:
             phase=phase,
             birds=tuple(birds),
             pigs=pigs,
+            blocks=blocks,
             slingshot=slingshot,
             score=score,
             high_score=high_score,
             coverage=PerceptionCoverage(
                 birds=ObservationCoverage.PARTIAL,
                 pigs=ObservationCoverage.PARTIAL,
-                blocks=ObservationCoverage.UNOBSERVED,
+                blocks=block_coverage,
             ),
         )

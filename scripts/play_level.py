@@ -45,7 +45,9 @@ from yeet.vision.score import ScoreRecognizer
 from yeet.vision.stability import SceneStabilizer
 from yeet.vision.stars import StarRecognizer
 from yeet.vision.state import GameState, GameStateDetector
+from yeet.world.geometry import SlingshotCoordinates
 from yeet.world.state import WorldPhase
+from yeet.world.view_transform import normalize_world
 
 
 def save_image(path, image):
@@ -162,6 +164,8 @@ def create_session(args):
 
 
 def create_perception(args):
+    from yeet.vision.detectors.hybrid_pigs import HybridPigDetector
+
     template = cv2.imread(str(args.templates / "slingshot.png"))
 
     if template is None:
@@ -172,8 +176,13 @@ def create_perception(args):
     pipeline = BlockPipeline()
     pipeline.warmup()
 
+    pig_directory = args.templates / "pigs"
+
+    pig_detector = HybridPigDetector(pig_directory) if pig_directory.is_dir() else None
+
     return PerceptionEngine(
         slingshot_detector=locator,
+        pig_detector=pig_detector,
         block_pipeline=pipeline,
     )
 
@@ -219,9 +228,12 @@ def prepare_calibrated_scene(
     attempts,
     expected_anchor=None,
     anchor_tolerance=8.0,
+    auto_scale=False,
 ):
     if attempts <= 0:
         raise ValueError("Invalid recovery attempt count")
+
+    previous_view = None
 
     for attempt in range(1, attempts + 1):
         print(f"Camera preparation attempt: {attempt}/{attempts}")
@@ -244,20 +256,67 @@ def prepare_calibrated_scene(
         )
 
         if state.slingshot is None:
+            previous_view = None
             print("Slingshot unavailable; recovering camera")
             continue
 
         if state.slingshot.reused:
+            previous_view = None
             print("Reused slingshot rejected")
             continue
 
-        if not calibration.matches_scale(state.slingshot.scale):
-            print(f"Unexpected scale: {state.slingshot.scale:.4f}; recovering camera")
-            continue
-
+        observed_scale = state.slingshot.scale
         visual_anchor = state.slingshot.anchor
 
-        x, y = calibration.corrected_anchor(
+        if auto_scale:
+            if not 0.6 <= observed_scale <= 1.3:
+                previous_view = None
+                print("Unsupported camera scale")
+                continue
+
+            if state.slingshot.score < 0.80:
+                previous_view = None
+                print("Insufficient slingshot confidence")
+                continue
+
+            current_view = (
+                observed_scale,
+                visual_anchor.x,
+                visual_anchor.y,
+            )
+
+            if previous_view is None:
+                previous_view = current_view
+                print("Confirming detected camera scale")
+                continue
+
+            previous_scale, previous_x, previous_y = previous_view
+
+            previous_view = current_view
+
+            if (
+                abs(observed_scale - previous_scale) > 0.015
+                or hypot(
+                    visual_anchor.x - previous_x,
+                    visual_anchor.y - previous_y,
+                )
+                > 5.0
+            ):
+                print("Camera view changed; confirming again")
+                continue
+
+        elif not calibration.matches_scale(observed_scale):
+            print(f"Unexpected scale: {observed_scale:.4f}; recovering camera")
+            continue
+
+        active_calibration = replace(
+            calibration,
+            scale=observed_scale,
+            anchor_offset_x=(calibration.anchor_offset_x * observed_scale),
+            anchor_offset_y=(calibration.anchor_offset_y * observed_scale),
+        )
+
+        x, y = active_calibration.corrected_anchor(
             visual_anchor.x,
             visual_anchor.y,
         )
@@ -281,6 +340,18 @@ def prepare_calibrated_scene(
                 anchor=control_anchor,
             ),
         )
+
+        if not state.ready_to_plan:
+            print("Camera stable but perception incomplete; reobserving")
+
+            if frame_id == 2 and not state.pigs:
+                detection = session.game.detect_state()
+
+                if detection.state is GameState.TRANSITION or detection.state.terminal:
+                    raise RuntimeError("Outcome changed during perception")
+
+            previous_view = None
+            continue
 
         print(f"Visual anchor: {visual_anchor}")
         print(f"Calibrated anchor: {control_anchor}")
@@ -336,7 +407,7 @@ def main():
     parser.add_argument(
         "--expected-sling-scale",
         type=float,
-        default=1.0,
+        default=None,
     )
 
     parser.add_argument(
@@ -457,8 +528,13 @@ def main():
     if args.output.exists():
         parser.error("Output directory already exists")
 
-    if not isfinite(args.expected_sling_scale) or args.expected_sling_scale <= 0:
+    if args.expected_sling_scale is not None and (
+        not isfinite(args.expected_sling_scale) or args.expected_sling_scale <= 0
+    ):
         parser.error("Invalid expected slingshot scale")
+
+    if args.expected_anchor is not None and args.expected_sling_scale is None:
+        args.expected_sling_scale = 1.0
 
     if not isfinite(args.scale_tolerance) or not 0 <= args.scale_tolerance < 1:
         parser.error("Invalid scale tolerance")
@@ -474,7 +550,7 @@ def main():
     calibration = ViewCalibration(
         width=args.expected_size[0],
         height=args.expected_size[1],
-        scale=args.expected_sling_scale,
+        scale=args.expected_sling_scale or 1.0,
         scale_tolerance=args.scale_tolerance,
         anchor_offset_x=args.anchor_offset[0],
         anchor_offset_y=args.anchor_offset[1],
@@ -540,6 +616,7 @@ def main():
         attempts=args.camera_attempts,
         expected_anchor=args.expected_anchor,
         anchor_tolerance=args.anchor_tolerance,
+        auto_scale=args.expected_sling_scale is None,
     )
 
     frame = prepared.frame
@@ -563,13 +640,27 @@ def main():
 
     ground_y = estimate_ground(state)
 
-    print(f"Estimated ground: {ground_y:.2f}")
+    canonical = normalize_world(
+        state,
+        ground_y,
+    )
+
+    planning_state = canonical.state
+
+    print(f"Estimated screen ground: {ground_y:.2f}")
+    print(f"Canonical ground: {canonical.ground_y:.2f}")
+    print(f"Camera scale: {canonical.scale:.4f}")
+    print(
+        f"Canonical resolution: "
+        f"{planning_state.frame_size.width}x"
+        f"{planning_state.frame_size.height}"
+    )
 
     start = perf_counter()
 
     result = planner.plan(
-        state,
-        ground_y=ground_y,
+        planning_state,
+        ground_y=canonical.ground_y,
     )
 
     planning_ms = (perf_counter() - start) * 1000
@@ -596,7 +687,7 @@ def main():
 
     if experiences:
         best = adaptive_plan(
-            state,
+            planning_state,
             result,
             planner,
             experiences,
@@ -635,6 +726,106 @@ def main():
 
         print(f"Selected strategy rank: {args.shot_rank}")
 
+    from os import environ
+
+    dynamic_mode = environ.get("YEET_DYNAMIC_MODE", "off")
+    dynamic_report = None
+
+    if dynamic_mode not in {"off", "observe", "select"}:
+        raise ValueError("Invalid YEET_DYNAMIC_MODE")
+
+    if dynamic_mode != "off":
+        from yeet.physics.simulation_adapter import build_simulation_scene
+        from yeet.planning.dynamic_ranking import (
+            DynamicRankingConfig,
+            rerank_dynamic,
+        )
+
+        print("\n========== DYNAMIC SHOT EVALUATION ==========")
+
+        scene = build_simulation_scene(
+            planning_state,
+            result.considered_blocks,
+            result.ground_y,
+        )
+
+        eligible = [best]
+
+        for evaluation in result.planning.ranking.evaluations:
+            candidate = evaluation.candidate
+
+            duplicate = any(
+                abs(candidate.pullback_distance - distance) <= 1.0
+                and abs(candidate.pullback_angle - angle) <= 1.0
+                for distance, angle in args.exclude_shot
+            )
+
+            if duplicate or evaluation is best:
+                continue
+
+            if candidate.target_id is None:
+                continue
+
+            eligible.append(evaluation)
+
+        configuration = DynamicRankingConfig(
+            shortlist_size=int(environ.get("YEET_DYNAMIC_SHORTLIST", "5")),
+        )
+
+        dynamic_result = rerank_dynamic(
+            scene,
+            eligible,
+            launch_model,
+            position_model,
+            result.radius,
+            gravity=gravity,
+            config=configuration,
+        )
+
+        dynamic_report = dynamic_result.to_dict()
+        dynamic_report["mode"] = dynamic_mode
+
+        print(f"Dynamic runtime: {dynamic_result.runtime_ms:.3f} ms")
+
+        print(f"Baseline removed: {sorted(dynamic_result.baseline_removed)}")
+
+        for item in dynamic_result.evaluations:
+            print(
+                f"Target={item.candidate.target_id} | "
+                f"Distance={item.candidate.pullback_distance:.2f} | "
+                f"Angle={item.candidate.pullback_angle:.2f} | "
+                f"Analytical={item.analytical.utility:.1f} | "
+                f"Dynamic={item.dynamic_utility:.1f} | "
+                f"Combined={item.combined_utility:.1f} | "
+                f"Pigs={len(item.eliminated_pigs)} | "
+                f"Blocks={len(item.destroyed_blocks)} | "
+                f"Reliable={item.reliable}"
+            )
+
+        recommended = dynamic_result.best
+
+        if recommended is not None:
+            dynamic_report["recommended"] = recommended.to_dict()
+
+            print(
+                f"Dynamic recommendation: "
+                f"{recommended.candidate.pullback_distance:.2f}, "
+                f"{recommended.candidate.pullback_angle:.2f}"
+            )
+
+            if (
+                dynamic_mode == "select"
+                and not experiences
+                and args.shot_rank == 0
+                and all(item.reliable for item in dynamic_result.evaluations)
+            ):
+                best = recommended.analytical
+                print("Dynamic recommendation selected")
+            else:
+                print("Preserving original strategy selection")
+
+        dynamic_report["selected_candidate"] = best.candidate.candidate_id
+
     shot = best.candidate
 
     anchor = Point(
@@ -644,9 +835,11 @@ def main():
 
     angle = radians(shot.pullback_angle)
 
+    screen_distance = canonical.screen_pullback(shot.pullback_distance)
+
     release = Point(
-        anchor.x - shot.pullback_distance * cos(angle),
-        anchor.y + shot.pullback_distance * sin(angle),
+        anchor.x - screen_distance * cos(angle),
+        anchor.y + screen_distance * sin(angle),
     )
 
     mouse.mapper.device_position(anchor)
@@ -655,6 +848,7 @@ def main():
     print("\n========== SELECTED SHOT ==========")
     print(f"Target: {shot.target_id}")
     print(f"Distance: {shot.pullback_distance:.4f}")
+    print(f"Screen pullback: {screen_distance:.4f}")
     print(f"Angle: {shot.pullback_angle:.4f}")
     print(f"Flight time: {shot.flight_time:.4f}")
     print(f"Impact speed: {shot.impact_speed:.3f}")
@@ -663,11 +857,20 @@ def main():
     print(f"Anchor: {anchor}")
     print(f"Release: {release}")
 
+    considered_ids = {block.id for block in result.considered_blocks}
+
+    screen_blocks = tuple(block for block in state.blocks if block.id in considered_ids)
+
+    screen_coordinates = SlingshotCoordinates(
+        origin=state.slingshot.anchor,
+        scale=canonical.scale,
+    )
+
     save_preview(
         frame,
-        result.considered_blocks,
+        screen_blocks,
         state.pigs,
-        result.coordinates,
+        screen_coordinates,
         shot,
         launch_model,
         position_model,
@@ -678,6 +881,12 @@ def main():
     report = {
         "resolution": [width, height],
         "ground_y": ground_y,
+        "canonical_ground_y": canonical.ground_y,
+        "coordinate_system": "canonical",
+        "canonical_resolution": [
+            planning_state.frame_size.width,
+            planning_state.frame_size.height,
+        ],
         "anchor": [anchor.x, anchor.y],
         "release": [release.x, release.y],
         "slingshot_scale": state.slingshot.scale,
@@ -690,9 +899,11 @@ def main():
         "adaptive": bool(experiences),
         "experience_count": len(experiences),
         "level_result": None,
+        "dynamic_ranking": dynamic_report,
         "shot": {
             "target_id": shot.target_id,
             "distance": shot.pullback_distance,
+            "screen_distance": screen_distance,
             "angle": shot.pullback_angle,
             "flight_time": shot.flight_time,
             "impact_speed": shot.impact_speed,
@@ -832,6 +1043,77 @@ def main():
 
             print(f"Resolved outcome: {outcome.state.value}")
 
+            if outcome.state is GameState.PLAYING:
+                try:
+                    print("Restoring calibrated camera")
+
+                    recovered, updated = prepare_calibrated_scene(
+                        session,
+                        engine_factory,
+                        calibration,
+                        frame_id=2,
+                        timeout=args.prepare_timeout,
+                        attempts=args.camera_attempts,
+                        auto_scale=args.expected_sling_scale is None,
+                    )
+
+                    save_image(
+                        args.output / "recovered.png",
+                        recovered.frame,
+                    )
+
+                    report["post_shot"] = {
+                        "birds": len(updated.birds),
+                        "pigs": len(updated.pigs),
+                        "blocks": len(updated.blocks),
+                        "ready_to_plan": updated.ready_to_plan,
+                        "slingshot_scale": updated.slingshot.scale,
+                    }
+
+                    print(
+                        f"Observed pig count: {len(state.pigs)} -> {len(updated.pigs)}"
+                    )
+
+                    print(
+                        f"Observed block count: "
+                        f"{len(state.blocks)} -> {len(updated.blocks)}"
+                    )
+
+                except (RuntimeError, TimeoutError):
+                    latest = session.game.detect_state()
+
+                    if (
+                        latest.state is not GameState.TRANSITION
+                        and not latest.state.terminal
+                    ):
+                        raise
+
+                    print("Late terminal outcome detected")
+
+                    outcome = session.wait_for_outcome(
+                        timeout=args.outcome_timeout,
+                        transition_seen=True,
+                    )
+
+                    report["outcome_state"] = outcome.state.value
+
+                    print(f"Late outcome: {outcome.state.value}")
+
+                else:
+                    latest = session.game.detect_state()
+
+                    if latest.state is GameState.TRANSITION or latest.state.terminal:
+                        print("Outcome changed during camera recovery")
+
+                        outcome = session.wait_for_outcome(
+                            timeout=args.outcome_timeout,
+                            transition_seen=True,
+                        )
+
+                        report["outcome_state"] = outcome.state.value
+
+                        print(f"Late outcome: {outcome.state.value}")
+
             if outcome.state.terminal:
                 final = session.game.capture()
 
@@ -908,39 +1190,7 @@ def main():
 
                 save_report()
 
-            elif outcome.state is GameState.PLAYING:
-                print("Restoring calibrated camera")
-
-                recovered, updated = prepare_calibrated_scene(
-                    session,
-                    engine_factory,
-                    calibration,
-                    frame_id=2,
-                    timeout=args.prepare_timeout,
-                    attempts=args.camera_attempts,
-                )
-
-                save_image(
-                    args.output / "recovered.png",
-                    recovered.frame,
-                )
-
-                report["post_shot"] = {
-                    "birds": len(updated.birds),
-                    "pigs": len(updated.pigs),
-                    "blocks": len(updated.blocks),
-                    "ready_to_plan": updated.ready_to_plan,
-                    "slingshot_scale": updated.slingshot.scale,
-                }
-
-                print(f"Observed pig count: {len(state.pigs)} -> {len(updated.pigs)}")
-
-                print(
-                    f"Observed block count: "
-                    f"{len(state.blocks)} -> {len(updated.blocks)}"
-                )
-
-            else:
+            elif outcome.state is not GameState.PLAYING:
                 print("Post-shot game is paused")
 
         except (RuntimeError, TimeoutError, ValueError) as error:

@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Protocol
 
 import numpy as np
@@ -12,11 +12,13 @@ from yeet.vision.adapters import (
 from yeet.vision.block_pipeline import BlockPipeline
 from yeet.vision.colors import bgr_to_hsv_opencv
 from yeet.vision.detectors.birds import BirdDetector
+from yeet.vision.detectors.entity_verification import VerifiedEntity
 from yeet.vision.detectors.pigs import PigDetector
 from yeet.vision.detectors.slingshot import (
     SlingshotDetection,
     find_loaded_bird,
 )
+from yeet.vision.entity_perception import EntityPerceptionEngine
 from yeet.world.abilities import BirdAbility, BirdSpecies
 from yeet.world.entities import BirdStatus
 from yeet.world.geometry import FrameSize
@@ -42,6 +44,7 @@ class PerceptionEngine:
         bird_detector: BirdDetector | None = None,
         pig_detector: PigDetector | None = None,
         block_pipeline: BlockPipeline | None = None,
+        entity_engine: EntityPerceptionEngine | None = None,
     ) -> None:
         self.slingshot_detector = slingshot_detector
 
@@ -52,6 +55,16 @@ class PerceptionEngine:
         self.pig_detector = pig_detector if pig_detector is not None else PigDetector()
 
         self.block_pipeline = block_pipeline
+        self.entity_engine = entity_engine
+
+        self.last_entity_result = None
+        self.pig_inspection: (
+            Callable[
+                [np.ndarray, tuple[VerifiedEntity, ...]],
+                tuple[VerifiedEntity, ...],
+            ]
+            | None
+        ) = None
 
     def analyze(
         self,
@@ -79,6 +92,8 @@ class PerceptionEngine:
         ):
             raise ValueError("Expected a nonempty uint8 BGR image")
 
+        self.last_entity_result = None
+
         height, width = image.shape[:2]
 
         frame_size = FrameSize(
@@ -101,9 +116,6 @@ class PerceptionEngine:
 
         hsv = bgr_to_hsv_opencv(image)
 
-        bird_result = self.bird_detector.detect_hsv(hsv)
-        pig_result = self.pig_detector.detect_hsv(hsv)
-
         slingshot_detection = known_slingshot
         reused = known_slingshot is not None
 
@@ -111,7 +123,6 @@ class PerceptionEngine:
             slingshot_detection = self.slingshot_detector.detect(image)
 
         slingshot = None
-        loaded_detection = None
 
         if slingshot_detection is not None:
             slingshot = adapt_slingshot(
@@ -125,17 +136,46 @@ class PerceptionEngine:
             if slingshot.bbox.clip(frame_size) != slingshot.bbox:
                 raise ValueError("Slingshot bounding box outside frame")
 
-            loaded_detection = find_loaded_bird(
+        loaded_detection = None
+
+        if self.entity_engine is not None and slingshot_detection is not None:
+            result = self.entity_engine.analyze(
+                image,
                 slingshot_detection,
-                bird_result.detections,
             )
+
+            self.last_entity_result = result
+
+            bird_detections = result.birds
+            pig_detections = result.pigs
+
+            if self.pig_inspection is not None:
+                pig_detections = self.pig_inspection(
+                    image,
+                    tuple(pig_detections),
+                )
+            loaded_detection = result.loaded_bird
+
+        else:
+            bird_result = self.bird_detector.detect_hsv(hsv)
+
+            pig_result = self.pig_detector.detect_hsv(hsv)
+
+            bird_detections = bird_result.detections
+            pig_detections = pig_result.detections
+
+            if slingshot_detection is not None:
+                loaded_detection = find_loaded_bird(
+                    slingshot_detection,
+                    bird_detections,
+                )
 
         overrides = ability_overrides if ability_overrides is not None else {}
 
         birds = []
 
         for entity_id, detection in enumerate(
-            bird_result.detections,
+            bird_detections,
             start=1,
         ):
             species = resolve_species(detection.kind)
@@ -157,9 +197,12 @@ class PerceptionEngine:
             )
 
         pigs = tuple(
-            adapt_pig(detection, entity_id)
+            adapt_pig(
+                detection,
+                entity_id,
+            )
             for entity_id, detection in enumerate(
-                pig_result.detections,
+                pig_detections,
                 start=len(birds) + 1,
             )
         )
@@ -179,7 +222,7 @@ class PerceptionEngine:
                 image,
                 hsv=hsv,
                 exclusions=tuple(exclusions),
-                start_id=len(birds) + len(pigs) + 1,
+                start_id=(len(birds) + len(pigs) + 1),
             )
 
             blocks = result.blocks

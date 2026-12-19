@@ -180,3 +180,12 @@ def test_ppm_pixel_accuracy(sample_image):
 
     np.testing.assert_array_equal(png_frame, ppm_frame)
     np.testing.assert_array_equal(ppm_frame, sample_image)
+
+
+@pytest.fixture(autouse=True)
+def mock_capture_window_lookup(game_window):
+    with patch(
+        "yeet.capture.screen.find_game_window",
+        return_value=game_window,
+    ):
+        yield

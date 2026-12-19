@@ -1,5 +1,5 @@
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import numpy as np
 import pytest
@@ -128,7 +128,8 @@ def test_successful_inspection():
     assert result.restored
     assert result.zoom_confirmed
     assert len(result.observations) == 1
-    assert camera.toggle_native_zoom.call_count == 2
+    camera.toggle_native_zoom.assert_called_once()
+    camera.zoom_out.assert_called()
 
 
 def test_failed_zoom_does_not_toggle_again():
@@ -206,7 +207,10 @@ def test_multiple_views():
 
     assert result.successful
     assert len(result.observations) == 2
-    assert camera.pan.call_count == 1
+    assert camera.pan.call_args_list == [
+        call(Point(80, 40), Point(20, 40), settle=0.8),
+        call(Point(20, 40), Point(80, 40), settle=0.8),
+    ]
 
 
 def test_pan_continues_when_initial_registration_fails():
@@ -228,7 +232,10 @@ def test_pan_continues_when_initial_registration_fails():
         ),
     )
 
-    camera.pan.assert_called_once()
+    assert camera.pan.call_args_list == [
+        call(Point(80, 40), Point(20, 40), settle=0.8),
+        call(Point(20, 40), Point(80, 40), settle=0.8),
+    ]
     assert result.restored
     assert not result.zoom_confirmed
 
@@ -261,4 +268,5 @@ def test_restoration_attempted_after_capture_error():
             Point(10, 90),
         )
 
-    assert camera.toggle_native_zoom.call_count == 2
+    camera.toggle_native_zoom.assert_called_once()
+    camera.zoom_out.assert_called()

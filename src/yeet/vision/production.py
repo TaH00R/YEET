@@ -132,7 +132,10 @@ def create_production_perception(
         ),
         sprite_detector=SpritePigDetector(
             registry,
-            SpritePigConfig(),
+            SpritePigConfig(
+                sizes=(16, 20, 24, 28, 32, 36, 44, 56, 72, 96),
+                min_score=0.82,
+            ),
         ),
     )
     verifier = EntityVerifier(

@@ -19,6 +19,7 @@ from yeet.vision.detectors.slingshot import (
 class ContextualVerificationConfig:
     loaded_radius_ratio: float = 0.40
     loaded_min_score: float = 0.75
+    loaded_min_extent_ratio: float = 0.12
     loaded_min_margin: float = 0.0
     queue_min_score: float = 0.76
     queue_min_margin: float = 0.025
@@ -41,6 +42,7 @@ class ContextualVerificationConfig:
     def __post_init__(self):
         for value in (
             self.loaded_radius_ratio,
+            self.loaded_min_extent_ratio,
             self.loaded_min_score,
             self.loaded_min_margin,
             self.queue_min_score,
@@ -317,6 +319,13 @@ class ContextualVerificationPolicy:
                     False,
                     "loaded_ambiguous",
                 )
+
+            if (
+                slingshot is not None
+                and max(bbox[2:])
+                < max(slingshot.bbox[2:]) * config.loaded_min_extent_ratio
+            ):
+                return decision(False, "loaded_fragment")
 
             return decision(
                 True,

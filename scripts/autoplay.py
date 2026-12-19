@@ -83,6 +83,7 @@ class AutonomousAgent:
         shot_index,
         excluded,
         experiences=(),
+        expected_birds=None,
     ):
         output = (
             self.root
@@ -135,6 +136,11 @@ class AutonomousAgent:
             )
 
             command.extend(["--experience", str(experience_path)])
+
+        if expected_birds is not None:
+            command.extend(["--expected-birds", str(expected_birds)])
+
+        command.extend(["--expected-size", *map(str, self.args.expected_size)])
 
         if self.args.record_flight:
             command.append("--record-flight")
@@ -249,6 +255,8 @@ class AutonomousAgent:
 
         self.save_history()
 
+        expected_birds = None
+
         for shot_index in range(
             1,
             self.args.max_shots + 1,
@@ -259,6 +267,7 @@ class AutonomousAgent:
                 shot_index,
                 excluded if shot_index == 1 else (),
                 experiences if shot_index == 1 else (),
+                expected_birds=expected_birds,
             )
 
             attempt["shots"].append(report)
@@ -268,6 +277,26 @@ class AutonomousAgent:
                 if report.get("worker_error")
                 else decide_attempt(report)
             )
+
+            if decision is AttemptDecision.SHOOT:
+                lifecycle = report.get("shot_lifecycle") or {}
+                remaining = lifecycle.get("available_birds")
+
+                valid = (
+                    lifecycle.get("launch_confirmed") is True
+                    and lifecycle.get("inventory_consistent") is True
+                    and lifecycle.get("ready_for_next_shot") is True
+                    and type(remaining) is int
+                    and remaining > 0
+                    and lifecycle.get("observed_birds") == remaining
+                )
+
+                if valid:
+                    expected_birds = remaining
+                    print(f"Next shot inventory: {expected_birds}")
+                else:
+                    print("Lifecycle validation failed; stopping attempt")
+                    decision = AttemptDecision.STOP
 
             attempt["decision"] = decision.value
 
@@ -462,6 +491,13 @@ def main():
         "--expected-anchor",
         nargs=2,
         type=float,
+    )
+
+    parser.add_argument(
+        "--expected-size",
+        type=int,
+        nargs=2,
+        default=(1840, 1053),
     )
 
     args = parser.parse_args()

@@ -9,6 +9,10 @@ from yeet.control.game import GameController
 from yeet.vision.outcome import OutcomeAction
 from yeet.vision.result_completion import ResultCompletionDetector
 from yeet.vision.state import GameState
+from yeet.vision.ui_matching import (
+    match_ui_template,
+    reference_size,
+)
 
 
 class LevelNavigator:
@@ -23,6 +27,7 @@ class LevelNavigator:
 
         self.game = game
         self.threshold = threshold
+        self.reference_size = reference_size(directory)
 
         self.completion = ResultCompletionDetector(directory / "result_best.png")
 
@@ -53,18 +58,17 @@ class LevelNavigator:
 
         gray = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY)
 
-        th, tw = template.shape
-
-        if th > gray.shape[0] or tw > gray.shape[1]:
-            raise RuntimeError("Navigation template exceeds search region")
-
-        scores = cv2.matchTemplate(
+        match = match_ui_template(
             gray,
             template,
-            cv2.TM_CCOEFF_NORMED,
+            frame.shape,
+            self.reference_size,
         )
 
-        _, confidence, _, location = cv2.minMaxLoc(scores)
+        if match is None:
+            raise RuntimeError("Navigation template exceeds search region")
+
+        confidence, location, (tw, th) = match
 
         if confidence < self.threshold:
             raise RuntimeError(f"{name} button not recognized: {confidence:.4f}")

@@ -10,8 +10,14 @@ from play_level import create_session
 
 from yeet.control.attempts import (
     AttemptDecision,
-    decide_attempt,
     first_shot_parameters,
+)
+from yeet.control.mastery import (
+    positive_count,
+    same_opening,
+    summarize_campaign,
+    validate_opening,
+    worker_decision,
 )
 from yeet.control.navigation import LevelNavigator
 from yeet.planning.experience import extract_experiences
@@ -26,6 +32,7 @@ class AutonomousAgent:
     def __init__(self, args):
         self.args = args
         self.seed_attempts = []
+        self.seed_scene = None
 
         for history_path in args.seed_history:
             previous = json.loads(history_path.read_text(encoding="utf-8"))
@@ -37,6 +44,22 @@ class AutonomousAgent:
 
             if len(levels) != 1:
                 raise ValueError("Seed history must describe exactly one level")
+
+            scene = levels[0].get("opening_scene")
+
+            if scene is None:
+                if not args.allow_unverified_seed:
+                    raise ValueError("Legacy seed requires --allow-unverified-seed")
+
+                print("Warning: importing manually verified legacy history")
+
+            else:
+                if self.seed_scene is not None and not same_opening(
+                    self.seed_scene, scene
+                ):
+                    raise ValueError("Seed histories describe different levels")
+
+                self.seed_scene = scene
 
             self.seed_attempts.extend(levels[0]["attempts"])
 
@@ -65,6 +88,7 @@ class AutonomousAgent:
 
     def save_history(self):
         self.history["elapsed_seconds"] = perf_counter() - self.started
+        self.history["metrics"] = summarize_campaign(self.history)
 
         temporary = self.root / "history.tmp"
         destination = self.root / "history.json"
@@ -84,6 +108,7 @@ class AutonomousAgent:
         excluded,
         experiences=(),
         expected_birds=None,
+        opening_guard=None,
     ):
         output = (
             self.root
@@ -137,6 +162,25 @@ class AutonomousAgent:
 
             command.extend(["--experience", str(experience_path)])
 
+        if opening_guard is not None:
+            output.parent.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+            guard_path = output.parent / "opening_guard.json"
+
+            guard_path.write_text(
+                json.dumps(opening_guard, indent=2),
+            )
+
+            command.extend(
+                [
+                    "--opening-guard",
+                    str(guard_path),
+                ]
+            )
+
         if expected_birds is not None:
             command.extend(["--expected-birds", str(expected_birds)])
 
@@ -161,6 +205,7 @@ class AutonomousAgent:
             flush=True,
         )
 
+        started = perf_counter()
         completed = subprocess.run(
             command,
             check=False,
@@ -173,6 +218,7 @@ class AutonomousAgent:
         else:
             report = {}
 
+        report["worker_seconds"] = perf_counter() - started
         report["worker_exit_code"] = completed.returncode
         report["output"] = str(output)
 
@@ -255,7 +301,17 @@ class AutonomousAgent:
 
         self.save_history()
 
-        expected_birds = None
+        expected_birds = level.get("initial_birds")
+
+        guard = {
+            "same": level.get("opening_scene")
+            or (self.seed_scene if level_index == 1 else None),
+            "different": (
+                self.history["levels"][-2].get("opening_scene")
+                if level_index > 1
+                else None
+            ),
+        }
 
         for shot_index in range(
             1,
@@ -268,35 +324,45 @@ class AutonomousAgent:
                 excluded if shot_index == 1 else (),
                 experiences if shot_index == 1 else (),
                 expected_birds=expected_birds,
+                opening_guard=guard if shot_index == 1 else None,
             )
 
             attempt["shots"].append(report)
 
-            decision = (
-                AttemptDecision.STOP
-                if report.get("worker_error")
-                else decide_attempt(report)
+            if shot_index == 1 and not report.get("worker_error"):
+                scene = report.get("opening_scene")
+
+                if scene is None:
+                    report["recovery_error"] = "Missing opening scene"
+
+                else:
+                    try:
+                        validate_opening(scene, guard)
+
+                    except RuntimeError as error:
+                        report["recovery_error"] = str(error)
+
+                    else:
+                        if report.get("executed") is True:
+                            if level.get("opening_scene") is None:
+                                level["opening_scene"] = scene
+
+                            if level.get("initial_birds") is None and positive_count(
+                                report.get("bird_count")
+                            ):
+                                level["initial_birds"] = report["bird_count"]
+
+            decision, remaining = worker_decision(
+                report,
+                expected_birds,
             )
 
             if decision is AttemptDecision.SHOOT:
-                lifecycle = report.get("shot_lifecycle") or {}
-                remaining = lifecycle.get("available_birds")
+                expected_birds = remaining
+                print(f"Next shot inventory: {expected_birds}")
 
-                valid = (
-                    lifecycle.get("launch_confirmed") is True
-                    and lifecycle.get("inventory_consistent") is True
-                    and lifecycle.get("ready_for_next_shot") is True
-                    and type(remaining) is int
-                    and remaining > 0
-                    and lifecycle.get("observed_birds") == remaining
-                )
-
-                if valid:
-                    expected_birds = remaining
-                    print(f"Next shot inventory: {expected_birds}")
-                else:
-                    print("Lifecycle validation failed; stopping attempt")
-                    decision = AttemptDecision.STOP
+            elif decision is AttemptDecision.STOP:
+                print("Worker or lifecycle validation failed; stopping attempt")
 
             attempt["decision"] = decision.value
 
@@ -305,7 +371,15 @@ class AutonomousAgent:
             if decision is AttemptDecision.SHOOT:
                 continue
 
-            attempt["result"] = report.get("level_result")
+            attempt["result"] = (
+                report.get("level_result")
+                if decision
+                in (
+                    AttemptDecision.RETRY,
+                    AttemptDecision.MASTERED,
+                )
+                else None
+            )
             attempt["status"] = decision.value
 
             self.save_history()
@@ -325,6 +399,8 @@ class AutonomousAgent:
             "attempts": [],
             "best_score": None,
             "best_stars": 0,
+            "opening_scene": None,
+            "initial_birds": None,
         }
 
         self.history["levels"].append(level)
@@ -343,7 +419,15 @@ class AutonomousAgent:
 
             result = report.get("level_result") if report is not None else None
 
-            if result and result.get("complete"):
+            if (
+                result
+                and result.get("complete")
+                and decision
+                in (
+                    AttemptDecision.RETRY,
+                    AttemptDecision.MASTERED,
+                )
+            ):
                 stars = result.get("stars")
                 score = result.get("score")
 
@@ -500,6 +584,12 @@ def main():
         default=(1840, 1053),
     )
 
+    parser.add_argument(
+        "--allow-unverified-seed",
+        action="store_true",
+        help="Import an older history only when its level is manually verified",
+    )
+
     args = parser.parse_args()
 
     if (
@@ -546,6 +636,7 @@ def main():
     print(f"Attempts: {attempts}")
     print(f"Shots: {shots}")
     print(f"Elapsed: {perf_counter() - agent.started:.3f}s")
+    print(json.dumps(agent.history["metrics"], indent=2))
     print(f"History: {agent.root / 'history.json'}")
 
     if not completed:

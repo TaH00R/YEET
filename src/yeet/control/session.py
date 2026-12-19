@@ -60,6 +60,8 @@ class GameSession:
     def prepare_scene(
         self,
         timeout: float = 10.0,
+        *,
+        zoom_out: bool = True,
     ) -> StabilityResult:
         if not isfinite(timeout) or timeout <= 0:
             raise ValueError("Invalid preparation timeout")
@@ -80,7 +82,8 @@ class GameSession:
 
         self.game.ensure_playing(timeout=remaining)
 
-        self.camera.zoom_out(settle=0)
+        if zoom_out:
+            self.camera.zoom_out(settle=0)
 
         remaining = deadline - monotonic()
 

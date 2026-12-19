@@ -9,6 +9,7 @@ from yeet.vision.digits import (
     DigitRecognition,
     DigitRecognizer,
 )
+from yeet.vision.score_recovery import recognize_joined
 from yeet.vision.score_segmentation import (
     extract_final_score_region,
     score_mask,
@@ -101,7 +102,7 @@ class ScoreRecognizer:
         if not glyphs:
             return self.rejected("no_digits")
 
-        if not (self.config.min_digits <= len(glyphs) <= self.config.max_digits):
+        if len(glyphs) > self.config.max_digits:
             return self.rejected("invalid_digit_count")
 
         total = np.count_nonzero(mask)
@@ -122,6 +123,31 @@ class ScoreRecognizer:
             )
 
         results = tuple(self.digits.recognize(glyph.image) for glyph in glyphs)
+
+        if any(not result.valid for result in results):
+            recovered = []
+
+            for glyph, result in zip(glyphs, results, strict=True):
+                split = (
+                    recognize_joined(
+                        mask,
+                        glyph.bbox,
+                        self.digits,
+                    )
+                    if not result.valid
+                    else ()
+                )
+
+                recovered.extend(split or (result,))
+
+            results = tuple(recovered)
+
+        if not self.config.min_digits <= len(results) <= self.config.max_digits:
+            return self.rejected(
+                "invalid_digit_count",
+                results,
+                coverage,
+            )
 
         if any(not result.valid for result in results):
             return self.rejected(

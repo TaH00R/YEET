@@ -185,6 +185,7 @@ def select_adaptive(
             (
                 item.stars * 10000
                 + (item.score or 0) / 10
+                - 100 * (item.shots - 1)
                 - 300
                 * parameter_distance(
                     parameters,
@@ -244,6 +245,9 @@ def adaptive_plan(
 
     def add(evaluation):
         nonlocal rejected_equivalent
+
+        if evaluation.reward <= 0:
+            return
 
         parameters = shot_parameters(evaluation)
 

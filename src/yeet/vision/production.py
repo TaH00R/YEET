@@ -141,6 +141,10 @@ def create_production_perception(
     verifier = EntityVerifier(
         classifier,
         policy=ContextualVerificationPolicy(),
+        loaded_classifier=CachedAppearanceClassifier(
+            classifier.classifier.reference,
+            max_entries=128,
+        ),
     )
 
     recovery = CachedBirdRecovery(BidirectionalBirdRecovery())

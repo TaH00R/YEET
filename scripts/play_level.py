@@ -1,7 +1,8 @@
 import argparse
 import json
-from dataclasses import replace
+from dataclasses import asdict, replace
 from math import cos, hypot, isfinite, radians, sin
+from os import environ
 from pathlib import Path
 from time import perf_counter, sleep
 
@@ -16,7 +17,9 @@ from yeet.capture.window import (
     focus_game_window,
     is_game_focused,
 )
+from yeet.control.active_perception import ActivePerception
 from yeet.control.camera import CameraController
+from yeet.control.camera_inspection import CameraInspector
 from yeet.control.coordinates import (
     CoordinateMapper,
     InputCalibration,
@@ -24,7 +27,10 @@ from yeet.control.coordinates import (
 )
 from yeet.control.game import GameController
 from yeet.control.launch_recording import execute_launch, record_controlled_launch
+from yeet.control.launch_verification import LaunchVerifier
+from yeet.control.observation_consensus import EntityCounts, ObservationConsensus
 from yeet.control.session import GameSession
+from yeet.control.shot_lifecycle import ShotLifecycle, ShotObservation
 from yeet.control.timed_mouse import TimedMouseController
 from yeet.control.view_calibration import ViewCalibration
 from yeet.planning.adaptive import adaptive_plan
@@ -33,12 +39,9 @@ from yeet.planning.world_planner import (
     WorldPlanner,
     WorldPlannerConfig,
 )
-from yeet.vision.block_pipeline import BlockPipeline
-from yeet.vision.detectors.adaptive_slingshot import (
-    AdaptiveSlingshotDetector,
-)
+from yeet.vision.inspection_perception import InspectionPigPerception
 from yeet.vision.outcome import OutcomeEvaluator
-from yeet.vision.perception import PerceptionEngine
+from yeet.vision.production import create_production_perception
 from yeet.vision.result_completion import ResultCompletionDetector
 from yeet.vision.result_stability import ResultStabilizer
 from yeet.vision.score import ScoreRecognizer
@@ -164,26 +167,13 @@ def create_session(args):
 
 
 def create_perception(args):
-    from yeet.vision.detectors.hybrid_pigs import HybridPigDetector
-
-    template = cv2.imread(str(args.templates / "slingshot.png"))
-
-    if template is None:
-        raise RuntimeError("Slingshot template unavailable")
-
-    locator = AdaptiveSlingshotDetector(template)
-
-    pipeline = BlockPipeline()
-    pipeline.warmup()
-
-    pig_directory = args.templates / "pigs"
-
-    pig_detector = HybridPigDetector(pig_directory) if pig_directory.is_dir() else None
-
-    return PerceptionEngine(
-        slingshot_detector=locator,
-        pig_detector=pig_detector,
-        block_pipeline=pipeline,
+    refined = environ.get("YEET_REFINED_PERCEPTION", "0") == "1"
+    print(f"Perception backend: {'refined' if refined else 'legacy'}")
+    return create_production_perception(
+        templates=args.templates,
+        sprites=Path("data/assets/game_sprites"),
+        refined=refined,
+        include_blocks=True,
     )
 
 
@@ -215,6 +205,61 @@ def analyze(engine, frame, frame_id):
     if state.loaded_bird is not None:
         print(f"Loaded bird: {state.loaded_bird.species.value}")
 
+    result = engine.last_entity_result
+
+    if result is not None:
+        timings = result.timings
+
+        print("\n========== PERCEPTION PROFILING ==========")
+
+        stages = (
+            ("HSV conversion", timings.conversion_ms),
+            ("Bird detection", timings.birds_ms),
+            ("Pig detection", timings.pigs_ms),
+            ("Association", timings.association_ms),
+            ("Bird recovery", timings.recovery_ms),
+            ("Terrain", timings.terrain_ms),
+            ("Verification", timings.verification_ms),
+            ("Reconciliation", timings.reconciliation_ms),
+        )
+
+        for name, duration in stages:
+            print(f"{name:20s}: {duration:9.3f} ms")
+
+        print(f"Entity pipeline: {timings.total_ms:.3f} ms")
+        print(f"Other processing: {elapsed - timings.total_ms:.3f} ms")
+
+        print("\n========== ENTITY ACCOUNTING ==========")
+        print(f"Raw birds: {result.raw_bird_count}")
+        print(f"Associated birds: {result.associated_bird_count}")
+        print(f"Recovered candidates: {result.recovered_candidates}")
+        print(f"Raw pigs: {result.raw_pig_count}")
+        print(f"Verified birds: {result.bird_count}")
+        print(f"Verified pigs: {result.pig_count}")
+        print(f"Suppressed fragments: {result.suppressed_fragments}")
+
+        print("\n========== VERIFIED ENTITIES ==========")
+
+        for entity in result.verification.entities:
+            print(
+                f"{entity.kind:10s} "
+                f"bbox={entity.bbox} "
+                f"score={entity.score:.4f} "
+                f"margin={entity.margin:.4f} "
+                f"context={entity.context}"
+            )
+
+        print("\n========== REJECTED ENTITIES ==========")
+
+        for rejected in result.verification.rejected:
+            print(
+                f"{rejected.candidate.kind:10s} "
+                f"bbox={rejected.candidate.bbox} "
+                f"best={rejected.best_kind} "
+                f"score={rejected.best_score} "
+                f"reason={rejected.reason}"
+            )
+
     return state
 
 
@@ -229,11 +274,16 @@ def prepare_calibrated_scene(
     expected_anchor=None,
     anchor_tolerance=8.0,
     auto_scale=False,
+    active_perception=None,
 ):
     if attempts <= 0:
         raise ValueError("Invalid recovery attempt count")
 
     previous_view = None
+
+    if active_perception is not None:
+        active_perception.begin_turn()
+        active_perception.end_turn()
 
     for attempt in range(1, attempts + 1):
         print(f"Camera preparation attempt: {attempt}/{attempts}")
@@ -341,6 +391,41 @@ def prepare_calibrated_scene(
             ),
         )
 
+        if (
+            active_perception is not None
+            and engine.last_entity_result is not None
+            and state.loaded_bird is not None
+        ):
+            active_perception.enabled = True
+            active_perception.restored_frame = None
+
+            try:
+                state = analyze(
+                    engine,
+                    frame,
+                    frame_id=frame_id,
+                )
+            finally:
+                active_perception.end_turn()
+
+            if active_perception.restored_frame is not None:
+                verify_scene(
+                    frame,
+                    active_perception.restored_frame,
+                )
+
+            if state.slingshot is None:
+                previous_view = None
+                continue
+
+            state = replace(
+                state,
+                slingshot=replace(
+                    state.slingshot,
+                    anchor=control_anchor,
+                ),
+            )
+
         if not state.ready_to_plan:
             print("Camera stable but perception incomplete; reobserving")
 
@@ -360,157 +445,6 @@ def prepare_calibrated_scene(
         return prepared, state
 
     raise RuntimeError("Unable to restore calibrated gameplay view")
-
-
-def contextual_shadow(
-    args,
-    state,
-    frame,
-    session,
-    engine_factory,
-    calibration,
-    result,
-    best,
-    launch_model,
-    position_model,
-    gravity,
-):
-    from dataclasses import asdict
-
-    from yeet.planning.contextual_memory import ContextualShotMemory, encode_state
-    from yeet.planning.world_shadow import WorldShadow, rank_shadow
-    from yeet.vision.adaptive_terrain import AdaptiveTerrainSegmenter
-    from yeet.world.geometry import Point as WorldPoint
-
-    started = perf_counter()
-    shadow = WorldShadow(args.level_id, state, available=args.shadow_available_birds)
-    engine = engine_factory()
-    warnings = []
-    for index in range(2):
-        try:
-            current = session.game.capture()
-            if session.game.detector.detect(current).state is not GameState.PLAYING:
-                raise RuntimeError("Game is no longer playing")
-            verify_scene(frame, current)
-            observed = analyze(engine, current, state.frame_id + index + 1)
-            sling = observed.slingshot
-            if sling is None or sling.reused:
-                raise ValueError("Fresh slingshot unavailable")
-            active = replace(
-                calibration,
-                scale=sling.scale,
-                anchor_offset_x=calibration.anchor_offset_x * sling.scale,
-                anchor_offset_y=calibration.anchor_offset_y * sling.scale,
-            )
-            x, y = active.corrected_anchor(sling.anchor.x, sling.anchor.y)
-            observed = replace(
-                observed,
-                slingshot=replace(sling, anchor=WorldPoint(x, y)),
-            )
-            shadow.observe(observed)
-        except (RuntimeError, ValueError) as error:
-            warnings.append(str(error))
-            break
-
-    memory = ContextualShotMemory()
-    if args.contextual_memory is not None:
-        memory.load(args.contextual_memory)
-
-    eligible = [best]
-    seen = {best.candidate.candidate_id}
-    for item in result.planning.ranking.evaluations:
-        candidate = item.candidate
-        if (
-            candidate.candidate_id in seen
-            or item.reward <= 0
-            or candidate.pullback_distance <= 0
-        ):
-            continue
-        if any(
-            abs(candidate.pullback_distance - distance) <= 1.0
-            and abs(candidate.pullback_angle - angle) <= 1.0
-            for distance, angle in args.exclude_shot
-        ):
-            continue
-        eligible.append(item)
-        seen.add(candidate.candidate_id)
-
-    ranked = rank_shadow(shadow.scene, eligible, memory)
-    terrain = AdaptiveTerrainSegmenter().reconstruct(
-        cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    )
-    diagnostics = terrain.diagnostics
-    coordinates = state.slingshot.coordinates
-    collisions = {}
-    for item in (
-        best,
-        next(
-            evaluation
-            for evaluation in eligible
-            if evaluation.candidate.candidate_id == ranked[0].candidate_id
-        ),
-    ):
-        candidate = item.candidate
-        if candidate.candidate_id in collisions:
-            continue
-        angle = radians(candidate.pullback_angle)
-        pullback = WorldPoint(
-            candidate.pullback_distance * cos(angle),
-            candidate.pullback_distance * sin(angle),
-        )
-        origin = position_model.predict(pullback)
-        velocity = launch_model.predict(pullback)
-        path = []
-        for index in range(201):
-            t = candidate.flight_time * index / 200
-            path.append(
-                coordinates.to_screen(
-                    WorldPoint(
-                        origin.x + velocity.x * t,
-                        origin.y + velocity.y * t - 0.5 * gravity * t**2,
-                    )
-                )
-            )
-        collision = terrain.terrain.trajectory_collision(
-            path,
-            result.radius * coordinates.scale,
-        )
-        collisions[candidate.candidate_id] = {
-            "status": collision.status.value if diagnostics.reliable else "unknown",
-            "raw_status": collision.status.value,
-        }
-
-    save_image(args.output / "shadow_terrain.png", terrain.terrain.mask * 255)
-    report = {
-        "mode": "observe",
-        "scene": encode_state(shadow.scene),
-        "world": shadow.to_dict(),
-        "warnings": warnings,
-        "memory_records": len(memory),
-        "eligible": len(eligible),
-        "selected_candidate": best.candidate.candidate_id,
-        "recommended_candidate": ranked[0].candidate_id,
-        "recommendation_advisory": True,
-        "top_candidates": [asdict(item) for item in ranked[:10]],
-        "terrain": {
-            "reliable": diagnostics.reliable,
-            "coverage": diagnostics.coverage,
-            "profile_coverage": diagnostics.profile_coverage,
-            "warnings": diagnostics.warnings,
-            "collisions": collisions,
-        },
-        "elapsed_ms": (perf_counter() - started) * 1000,
-    }
-    print("\n========== CONTEXTUAL SHADOW ==========")
-    print(f"World: {report['world']}")
-    print(f"Memory records: {len(memory)}")
-    print(f"Candidates: {len(eligible)}")
-    print(f"Baseline: {report['selected_candidate']}")
-    print(f"Shadow recommendation: {report['recommended_candidate']}")
-    print(f"Terrain: {report['terrain']}")
-    print(f"Shadow: {report['elapsed_ms']:.3f} ms")
-    print("Preserving original strategy selection")
-    return report
 
 
 def main():
@@ -663,17 +597,7 @@ def main():
         default=8.0,
     )
 
-    parser.add_argument("--contextual-shadow", action="store_true")
-    parser.add_argument("--level-id")
-    parser.add_argument("--contextual-memory", type=Path)
-    parser.add_argument("--shadow-available-birds", type=int)
-
     args = parser.parse_args()
-
-    if args.contextual_shadow and not args.level_id:
-        parser.error("--contextual-shadow requires --level-id")
-    if args.shadow_available_birds is not None and args.shadow_available_birds <= 0:
-        parser.error("Available bird count must be positive")
 
     if not isfinite(args.anchor_tolerance) or args.anchor_tolerance <= 0:
         parser.error("Invalid anchor tolerance")
@@ -723,8 +647,10 @@ def main():
     if not isfinite(args.outcome_timeout) or args.outcome_timeout <= 0:
         parser.error("Invalid outcome timeout")
 
+    perception_engine = create_perception(args)
+
     def engine_factory():
-        return create_perception(args)
+        return perception_engine
 
     planner = WorldPlanner(
         launch_model=launch_model,
@@ -741,6 +667,29 @@ def main():
     print(f"Position RMSE: {position_rmse:.3f} px")
 
     window, mouse, session = create_session(args)
+
+    active_perception = None
+
+    if environ.get("YEET_ACTIVE_PERCEPTION", "0") == "1":
+        entity_engine = perception_engine.entity_engine
+
+        if entity_engine is None:
+            raise RuntimeError("Active perception requires refined perception")
+
+        active_perception = ActivePerception(
+            inspector=CameraInspector(
+                CameraController(mouse),
+                session.game.capture,
+            ),
+            perception=InspectionPigPerception(
+                verifier=entity_engine.verifier,
+                sprite_detector=entity_engine.pig_detector.sprite_detector,
+            ),
+        )
+
+        perception_engine.pig_inspection = active_perception.inspect
+
+        print("Active perception enabled")
 
     detector = session.game.detector
 
@@ -778,6 +727,7 @@ def main():
         expected_anchor=args.expected_anchor,
         anchor_tolerance=args.anchor_tolerance,
         auto_scale=args.expected_sling_scale is None,
+        active_perception=active_perception,
     )
 
     frame = prepared.frame
@@ -887,8 +837,6 @@ def main():
 
         print(f"Selected strategy rank: {args.shot_rank}")
 
-    from os import environ
-
     dynamic_mode = environ.get("YEET_DYNAMIC_MODE", "off")
     dynamic_report = None
 
@@ -987,33 +935,6 @@ def main():
 
         dynamic_report["selected_candidate"] = best.candidate.candidate_id
 
-    shadow_report = None
-    if args.contextual_shadow:
-        try:
-            shadow_report = contextual_shadow(
-                args,
-                state,
-                frame,
-                session,
-                engine_factory,
-                calibration,
-                result,
-                best,
-                launch_model,
-                position_model,
-                gravity,
-            )
-        except (
-            RuntimeError,
-            ValueError,
-            OSError,
-            KeyError,
-            TypeError,
-            cv2.error,
-        ) as error:
-            shadow_report = {"mode": "observe", "error": str(error)}
-            print(f"Contextual shadow unavailable: {error}")
-
     shot = best.candidate
 
     anchor = Point(
@@ -1088,7 +1009,6 @@ def main():
         "experience_count": len(experiences),
         "level_result": None,
         "dynamic_ranking": dynamic_report,
-        "contextual_shadow": shadow_report,
         "shot": {
             "target_id": shot.target_id,
             "distance": shot.pullback_distance,
@@ -1112,6 +1032,12 @@ def main():
         print("\nDRY RUN: No bird launched")
         print(f"Results: {args.output}")
         return
+
+    lifecycle = ShotLifecycle(len(state.birds), initially_loaded=True)
+    launch_verifier = LaunchVerifier()
+    consensus = ObservationConsensus()
+    report["shot_lifecycle"] = asdict(lifecycle.snapshot())
+    save_report()
 
     print("\n========== PRE-LAUNCH VALIDATION ==========")
 
@@ -1137,6 +1063,18 @@ def main():
         raise RuntimeError("Game state changed before launch")
 
     verify_scene(frame, current)
+
+    launch_reference = current.copy()
+    loaded_bbox = state.loaded_bird.bbox
+    launch_bbox = (
+        int(loaded_bbox.x),
+        int(loaded_bbox.y),
+        int(loaded_bbox.width),
+        int(loaded_bbox.height),
+    )
+    lifecycle.begin_release(perf_counter())
+    report["shot_lifecycle"] = asdict(lifecycle.snapshot())
+    save_report()
 
     print("\n========== EXECUTING SHOT ==========", flush=True)
 
@@ -1177,12 +1115,41 @@ def main():
 
     save_report()
 
-    print("Bird launched!")
+    print("Bird released; visual confirmation pending")
+
+    launch_evidence = None
+    if not args.record_flight:
+        try:
+            launch_evidence = launch_verifier.verify(
+                reference=launch_reference,
+                capture=session.game.capture,
+                bbox=launch_bbox,
+            )
+        except (RuntimeError, ValueError, TimeoutError) as error:
+            report["launch_evidence_error"] = str(error)
+        else:
+            report["launch_evidence"] = asdict(launch_evidence)
+            print("\n========== LAUNCH EVIDENCE ==========")
+            print(f"Loaded region changed: {launch_evidence.changed}")
+            print(
+                f"Maximum changed fraction: {launch_evidence.maximum_changed_fraction:.2%}"
+            )
+            print(f"Observation time: {launch_evidence.elapsed_seconds:.3f}s")
+
+    entity_engine = perception_engine.entity_engine
+    if entity_engine is not None:
+        entity_engine.terrain_segmenter.invalidate()
+        entity_engine.recovery.invalidate()
+
+    save_report()
 
     if not args.record_flight:
         print("Lightweight execution: flight recording disabled")
 
-        wait_time = max(3.0, shot.flight_time + 2.0)
+        elapsed_observation = (
+            launch_evidence.elapsed_seconds if launch_evidence is not None else 0.0
+        )
+        wait_time = max(0.0, max(3.0, shot.flight_time + 2.0) - elapsed_observation)
 
         print(f"Initial flight observation wait: {wait_time:.3f}s")
 
@@ -1244,6 +1211,7 @@ def main():
                         timeout=args.prepare_timeout,
                         attempts=args.camera_attempts,
                         auto_scale=args.expected_sling_scale is None,
+                        active_perception=active_perception,
                     )
 
                     save_image(
@@ -1267,6 +1235,75 @@ def main():
                         f"Observed block count: "
                         f"{len(state.blocks)} -> {len(updated.blocks)}"
                     )
+
+                    print("\n========== INVENTORY RECONCILIATION ==========")
+                    consensus.reset()
+                    agreement = consensus.snapshot()
+
+                    for observation_index in range(5):
+                        observation_frame = session.game.capture()
+                        if (
+                            session.game.detector.detect(observation_frame).state
+                            is not GameState.PLAYING
+                        ):
+                            break
+
+                        observation_state = analyze(
+                            perception_engine,
+                            observation_frame,
+                            frame_id=3 + observation_index,
+                        )
+
+                        agreement = consensus.observe(
+                            EntityCounts(
+                                birds=len(observation_state.birds),
+                                pigs=len(observation_state.pigs),
+                                blocks=len(observation_state.blocks),
+                                loaded=observation_state.loaded_bird is not None,
+                            )
+                        )
+                        print(
+                            f"Observation {observation_index + 1}: "
+                            f"birds={len(observation_state.birds)} "
+                            f"pigs={len(observation_state.pigs)} "
+                            f"blocks={len(observation_state.blocks)} "
+                            f"agreement={agreement.confidence:.2%}"
+                        )
+                        if agreement.stable:
+                            break
+                        sleep(0.08)
+
+                    report["post_shot_consensus"] = asdict(agreement)
+                    counts = agreement.counts if agreement.stable else None
+                    launch_supported = (
+                        counts is not None
+                        and counts.birds == len(state.birds) - 1
+                        and launch_evidence is not None
+                        and launch_evidence.changed
+                    )
+                    snapshot = lifecycle.observe(
+                        ShotObservation(
+                            timestamp=perf_counter(),
+                            settled=report["settled"],
+                            launch_detected=launch_supported,
+                            next_bird_loaded=counts.loaded
+                            if counts is not None
+                            else False,
+                            observed_birds=counts.birds if counts is not None else None,
+                            observed_pigs=counts.pigs if counts is not None else None,
+                            observed_blocks=counts.blocks
+                            if counts is not None
+                            else None,
+                        )
+                    )
+                    report["shot_lifecycle"] = asdict(snapshot)
+                    print(f"Shot phase: {snapshot.phase.value}")
+                    print(f"Launch confirmed: {snapshot.launch_confirmed}")
+                    print(f"Expected birds: {snapshot.available_birds}")
+                    print(f"Observed birds: {snapshot.observed_birds}")
+                    print(f"Inventory consistent: {snapshot.inventory_consistent}")
+                    print(f"Ready for next shot: {snapshot.ready_for_next_shot}")
+                    save_report()
 
                 except (RuntimeError, TimeoutError):
                     latest = session.game.detect_state()
@@ -1304,6 +1341,16 @@ def main():
                         print(f"Late outcome: {outcome.state.value}")
 
             if outcome.state.terminal:
+                snapshot = lifecycle.observe(
+                    ShotObservation(
+                        timestamp=perf_counter(),
+                        settled=report["settled"],
+                        terminal=True,
+                    )
+                )
+                report["shot_lifecycle"] = asdict(snapshot)
+                report["shot_lifecycle"]["terminal"] = True
+                report["shot_lifecycle"]["ready_for_next_shot"] = False
                 final = session.game.capture()
 
                 save_image(

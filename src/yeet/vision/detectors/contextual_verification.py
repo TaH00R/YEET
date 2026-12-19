@@ -22,11 +22,21 @@ class ContextualVerificationConfig:
     loaded_min_margin: float = 0.0
     queue_min_score: float = 0.76
     queue_min_margin: float = 0.025
+    queue_context_min_score: float = 0.80
+    queue_context_min_margin: float = 0.0
+    queue_fragment_extent_ratio: float = 0.12
+    queue_min_extent_ratio: float = 0.16
+    queue_max_extent_ratio: float = 0.85
+    queue_min_thickness_ratio: float = 0.12
+    queue_max_horizontal_distance: float = 4.0
+    queue_min_vertical_distance: float = 0.15
+    queue_max_vertical_distance: float = 1.8
     pig_min_score: float = 0.78
     pig_min_margin: float = 0.025
     pig_support_iou: float = 0.20
     terrain_overlap_threshold: float = 0.65
     min_pig_extent_ratio: float = 0.16
+    queue_context_max_extent_ratio: float = 0.26
 
     def __post_init__(self):
         for value in (
@@ -35,6 +45,12 @@ class ContextualVerificationConfig:
             self.loaded_min_margin,
             self.queue_min_score,
             self.queue_min_margin,
+            self.queue_context_min_score,
+            self.queue_context_min_margin,
+            self.queue_fragment_extent_ratio,
+            self.queue_min_extent_ratio,
+            self.queue_max_extent_ratio,
+            self.queue_min_thickness_ratio,
             self.pig_min_score,
             self.pig_min_margin,
             self.pig_support_iou,
@@ -43,6 +59,23 @@ class ContextualVerificationConfig:
         ):
             if not isfinite(value) or not 0 <= value <= 1:
                 raise ValueError("Invalid contextual threshold")
+
+        for value in (
+            self.queue_max_horizontal_distance,
+            self.queue_min_vertical_distance,
+            self.queue_max_vertical_distance,
+        ):
+            if not isfinite(value) or value < 0:
+                raise ValueError("Invalid queue distance")
+
+        if self.queue_min_extent_ratio > self.queue_max_extent_ratio:
+            raise ValueError("Invalid queue extent range")
+
+        if self.queue_min_vertical_distance > self.queue_max_vertical_distance:
+            raise ValueError("Invalid queue vertical range")
+
+        if self.queue_fragment_extent_ratio > self.queue_min_extent_ratio:
+            raise ValueError("Invalid fragment extent threshold")
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +104,9 @@ def terrain_overlap(
     x1 = min(width, x + w)
     y1 = min(height, y + h)
 
+    if x0 >= x1 or y0 >= y1:
+        return 0.0
+
     region = mask[y0:y1, x0:x1]
 
     if region.size == 0:
@@ -94,17 +130,12 @@ def is_loaded_candidate(
 
     ax, ay = slingshot.anchor
 
-    scale = max(
-        slingshot.bbox[2:],
-    )
+    scale = max(slingshot.bbox[2:])
 
-    return (
-        hypot(
-            cx - ax,
-            cy - ay,
-        )
-        <= scale * radius_ratio
-    )
+    if scale <= 0:
+        return False
+
+    return hypot(cx - ax, cy - ay) <= scale * radius_ratio
 
 
 class ContextualVerificationPolicy:
@@ -113,7 +144,61 @@ class ContextualVerificationPolicy:
         config: ContextualVerificationConfig | None = None,
     ):
         self.config = config or ContextualVerificationConfig()
+
         self.queue_recovery = QueueRecoveryPolicy()
+
+    def queue_geometry_supported(
+        self,
+        candidate: EntityCandidate,
+        species: str,
+        bbox: tuple[int, int, int, int],
+        slingshot: SlingshotDetection | None,
+    ) -> bool:
+        if slingshot is None:
+            return False
+
+        if species == "pig":
+            return False
+
+        if candidate.kind != species:
+            return False
+
+        config = self.config
+
+        scale = max(slingshot.bbox[2:])
+
+        if scale <= 0:
+            return False
+
+        x, y, width, height = bbox
+
+        if width <= 0 or height <= 0:
+            return False
+
+        extent = max(width, height) / scale
+        thickness = min(width, height) / scale
+
+        center_x = x + width / 2
+        center_y = y + height / 2
+
+        anchor_x, anchor_y = slingshot.anchor
+
+        horizontal = abs(center_x - anchor_x) / scale
+        vertical = (center_y - anchor_y) / scale
+
+        return (
+            config.queue_min_extent_ratio
+            <= extent
+            <= min(
+                config.queue_max_extent_ratio,
+                config.queue_context_max_extent_ratio,
+            )
+            and thickness >= config.queue_min_thickness_ratio
+            and horizontal <= config.queue_max_horizontal_distance
+            and config.queue_min_vertical_distance
+            <= vertical
+            <= config.queue_max_vertical_distance
+        )
 
     def evaluate(
         self,
@@ -163,47 +248,95 @@ class ContextualVerificationPolicy:
             )
 
         if not isfinite(score) or not isfinite(margin):
-            return decision(False, "invalid_confidence")
+            return decision(
+                False,
+                "invalid_confidence",
+            )
+
+        if bbox[2] <= 0 or bbox[3] <= 0:
+            return decision(
+                False,
+                "invalid_geometry",
+            )
 
         if species == "pig":
             if loaded:
-                return decision(False, "pig_at_anchor")
-
-            if not supported:
-                return decision(False, "unsupported_pig")
-
-            if slingshot is not None:
-                scale = max(
-                    slingshot.bbox[2:],
+                return decision(
+                    False,
+                    "pig_at_anchor",
                 )
 
+            if not supported:
+                return decision(
+                    False,
+                    "unsupported_pig",
+                )
+
+            if slingshot is not None:
+                scale = max(slingshot.bbox[2:])
                 extent = max(bbox[2:])
 
                 if extent < scale * config.min_pig_extent_ratio:
-                    return decision(False, "pig_scale")
+                    return decision(
+                        False,
+                        "pig_scale",
+                    )
 
             if score < config.pig_min_score:
-                return decision(False, "low_score")
+                return decision(
+                    False,
+                    "low_score",
+                )
 
             if margin < config.pig_min_margin:
-                return decision(False, "ambiguous")
+                return decision(
+                    False,
+                    "ambiguous",
+                )
 
-            return decision(True, "accepted")
+            return decision(
+                True,
+                "accepted",
+            )
 
         if loaded:
             if candidate.kind != species:
-                return decision(False, "loaded_species_conflict")
+                return decision(
+                    False,
+                    "loaded_species_conflict",
+                )
 
             if score < config.loaded_min_score:
-                return decision(False, "loaded_low_score")
+                return decision(
+                    False,
+                    "loaded_low_score",
+                )
 
             if margin < config.loaded_min_margin:
-                return decision(False, "loaded_ambiguous")
+                return decision(
+                    False,
+                    "loaded_ambiguous",
+                )
 
-            return decision(True, "accepted")
+            return decision(
+                True,
+                "accepted",
+            )
 
         if overlap >= config.terrain_overlap_threshold and candidate.kind != species:
-            return decision(False, "terrain_conflict")
+            return decision(
+                False,
+                "terrain_conflict",
+            )
+
+        if slingshot is not None:
+            scale = max(slingshot.bbox[2:])
+
+            if scale > 0 and max(bbox[2:]) < scale * config.queue_fragment_extent_ratio:
+                return decision(
+                    False,
+                    "queue_fragment",
+                )
 
         if score < config.queue_min_score:
             recovered = self.queue_recovery.accepts(
@@ -217,11 +350,40 @@ class ContextualVerificationPolicy:
             )
 
             if recovered:
-                return decision(True, "queue_recovered")
+                return decision(
+                    True,
+                    "queue_recovered",
+                )
 
-            return decision(False, "low_score")
+            return decision(
+                False,
+                "low_score",
+            )
 
         if margin < config.queue_min_margin:
-            return decision(False, "ambiguous")
+            context_supported = (
+                score >= config.queue_context_min_score
+                and margin >= config.queue_context_min_margin
+                and self.queue_geometry_supported(
+                    candidate,
+                    species,
+                    bbox,
+                    slingshot,
+                )
+            )
 
-        return decision(True, "accepted")
+            if context_supported:
+                return decision(
+                    True,
+                    "queue_context_confirmed",
+                )
+
+            return decision(
+                False,
+                "ambiguous",
+            )
+
+        return decision(
+            True,
+            "accepted",
+        )

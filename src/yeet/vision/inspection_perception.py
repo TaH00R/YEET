@@ -16,6 +16,7 @@ from yeet.vision.detectors.entity_verification import (
 from yeet.vision.detectors.hybrid_pigs import merge_detections
 from yeet.vision.detectors.pigs import PigDetector
 from yeet.vision.detectors.sprite_pigs import SpritePigDetector
+from yeet.vision.detectors.sprite_search_bands import view_search_sizes
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +165,8 @@ class InspectionPigPerception:
     def detect(
         self,
         image: np.ndarray,
+        *,
+        view_scale: float | None = None,
     ) -> tuple[VerifiedEntity, ...]:
         if image.ndim != 3 or image.shape[2] != 3 or image.dtype != np.uint8:
             raise ValueError("Expected uint8 BGR image")
@@ -196,9 +199,18 @@ class InspectionPigPerception:
 
             sprite_started = perf_counter()
 
-            sprite_candidates = self.sprite_detector.detect_regions(
-                hsv,
-                regions,
+            sprite_candidates = (
+                self.sprite_detector.detect_regions(hsv, regions)
+                if view_scale is None
+                else self.sprite_detector.detect_regions(
+                    hsv,
+                    regions,
+                    min_extent=view_search_sizes(
+                        self.sprite_detector.config.sizes,
+                        overview_min_extent=24.0 * image.shape[1] / 1920.0,
+                        view_scale=view_scale,
+                    )[0],
+                )
             )
 
             sprite_ms = (perf_counter() - sprite_started) * 1000

@@ -28,9 +28,18 @@ from yeet.control.coordinates import (
 from yeet.control.game import GameController
 from yeet.control.launch_recording import execute_launch, record_controlled_launch
 from yeet.control.launch_verification import LaunchVerifier
-from yeet.control.observation_consensus import EntityCounts, ObservationConsensus
+from yeet.control.local_pig_verification import reverify_pig_count
+from yeet.control.post_shot_consensus import (
+    InventoryObservation,
+    resolve_inventory,
+)
+from yeet.control.scene_inventory import (
+    confirm_bird_count,
+    retained_pig_count,
+)
 from yeet.control.session import GameSession
 from yeet.control.shot_lifecycle import ShotLifecycle, ShotObservation
+from yeet.control.terminal_capture import TerminalCapture
 from yeet.control.timed_mouse import TimedMouseController
 from yeet.control.view_calibration import ViewCalibration
 from yeet.planning.adaptive import adaptive_plan
@@ -597,6 +606,12 @@ def main():
         default=8.0,
     )
 
+    parser.add_argument(
+        "--expected-birds",
+        type=int,
+        default=None,
+    )
+
     args = parser.parse_args()
 
     if not isfinite(args.anchor_tolerance) or args.anchor_tolerance <= 0:
@@ -1033,9 +1048,52 @@ def main():
         print(f"Results: {args.output}")
         return
 
-    lifecycle = ShotLifecycle(len(state.birds), initially_loaded=True)
+    print("\\n========== INITIAL INVENTORY CONFIRMATION ==========")
+    inventory_observations = [len(state.birds)]
+
+    for inventory_index in range(7):
+        inventory_frame = session.game.capture()
+
+        if session.game.detector.detect(inventory_frame).state is not GameState.PLAYING:
+            raise RuntimeError("Game state changed during inventory confirmation")
+
+        verify_scene(frame, inventory_frame)
+
+        inventory_state = analyze(
+            perception_engine,
+            inventory_frame,
+            frame_id=20 + inventory_index,
+        )
+
+        loaded = inventory_state.loaded_bird
+
+        if loaded is not None and loaded.species == state.loaded_bird.species:
+            inventory_observations.append(len(inventory_state.birds))
+
+        sleep(0.08)
+
+    initial_bird_count = confirm_bird_count(
+        tuple(inventory_observations),
+    )
+
+    print(f"Inventory observations: {inventory_observations}")
+    print(f"Confirmed initial birds: {initial_bird_count}")
+
+    if initial_bird_count is None:
+        raise RuntimeError("Initial bird inventory remains uncertain")
+
+    if args.expected_birds is not None and initial_bird_count != args.expected_birds:
+        raise RuntimeError(
+            f"Inventory continuity mismatch: expected "
+            f"{args.expected_birds}, confirmed {initial_bird_count}"
+        )
+
+    report["planning_bird_count"] = len(state.birds)
+    report["bird_count"] = initial_bird_count
+    report["initial_inventory_observations"] = inventory_observations
+
+    lifecycle = ShotLifecycle(initial_bird_count, initially_loaded=True)
     launch_verifier = LaunchVerifier()
-    consensus = ObservationConsensus()
     report["shot_lifecycle"] = asdict(lifecycle.snapshot())
     save_report()
 
@@ -1199,6 +1257,8 @@ def main():
 
             print(f"Resolved outcome: {outcome.state.value}")
 
+            terminal_capture = TerminalCapture(session.game)
+
             if outcome.state is GameState.PLAYING:
                 try:
                     print("Restoring calibrated camera")
@@ -1237,62 +1297,197 @@ def main():
                     )
 
                     print("\n========== INVENTORY RECONCILIATION ==========")
-                    consensus.reset()
-                    agreement = consensus.snapshot()
 
-                    for observation_index in range(5):
+                    samples = []
+                    agreement = resolve_inventory(())
+                    observation_frame = None
+                    observation_state = None
+                    scene_consistent = True
+
+                    for observation_index in range(7):
                         observation_frame = session.game.capture()
+
                         if (
                             session.game.detector.detect(observation_frame).state
                             is not GameState.PLAYING
                         ):
+                            scene_consistent = False
+                            break
+
+                        try:
+                            verify_scene(recovered.frame, observation_frame)
+                        except RuntimeError:
+                            scene_consistent = False
                             break
 
                         observation_state = analyze(
                             perception_engine,
                             observation_frame,
-                            frame_id=3 + observation_index,
+                            frame_id=30 + observation_index,
                         )
 
-                        agreement = consensus.observe(
-                            EntityCounts(
+                        loaded = observation_state.loaded_bird
+
+                        samples.append(
+                            InventoryObservation(
                                 birds=len(observation_state.birds),
-                                pigs=len(observation_state.pigs),
                                 blocks=len(observation_state.blocks),
-                                loaded=observation_state.loaded_bird is not None,
+                                loaded_species=(
+                                    loaded.species.value if loaded is not None else None
+                                ),
                             )
                         )
+
+                        agreement = resolve_inventory(tuple(samples))
+
                         print(
-                            f"Observation {observation_index + 1}: "
-                            f"birds={len(observation_state.birds)} "
-                            f"pigs={len(observation_state.pigs)} "
-                            f"blocks={len(observation_state.blocks)} "
+                            f"Inventory observation {observation_index + 1}: "
+                            f"birds={samples[-1].birds} "
+                            f"blocks={samples[-1].blocks} "
+                            f"loaded={samples[-1].loaded_species} "
                             f"agreement={agreement.confidence:.2%}"
                         )
-                        if agreement.stable:
+
+                        if agreement.stable and agreement.samples >= 4:
                             break
+
                         sleep(0.08)
 
-                    report["post_shot_consensus"] = asdict(agreement)
-                    counts = agreement.counts if agreement.stable else None
+                    inventory = agreement.observation if scene_consistent else None
+
+                    confirmed_pigs = None
+                    pig_source = None
+
+                    if inventory is not None and observation_state is not None:
+                        known_boxes = tuple(pig.bbox for pig in updated.pigs)
+                        observed_boxes = tuple(
+                            pig.bbox for pig in observation_state.pigs
+                        )
+
+                        confirmed_pigs = retained_pig_count(
+                            recovered.frame,
+                            observation_frame,
+                            known_boxes,
+                            observed_boxes,
+                        )
+
+                        if confirmed_pigs is not None:
+                            pig_source = "retained"
+
+                        if confirmed_pigs is None:
+                            entity_engine = perception_engine.entity_engine
+
+                            if entity_engine is not None:
+                                sprite_detector = getattr(
+                                    entity_engine.pig_detector,
+                                    "sprite_detector",
+                                    None,
+                                )
+
+                                if sprite_detector is not None:
+                                    local_start = perf_counter()
+
+                                    confirmed_pigs = reverify_pig_count(
+                                        observation_frame,
+                                        known_boxes,
+                                        observed_boxes,
+                                        sprite_detector,
+                                        entity_engine.verifier,
+                                    )
+
+                                    print(
+                                        f"Local pig verification: "
+                                        f"{(perf_counter() - local_start) * 1000:.3f} ms"
+                                    )
+
+                                    if confirmed_pigs is not None:
+                                        pig_source = "local"
+
+                        if confirmed_pigs is None:
+                            print("Refreshing active pig perception once")
+
+                            try:
+                                refreshed, refreshed_state = prepare_calibrated_scene(
+                                    session,
+                                    engine_factory,
+                                    calibration,
+                                    frame_id=2,
+                                    timeout=args.prepare_timeout,
+                                    attempts=args.camera_attempts,
+                                    auto_scale=args.expected_sling_scale is None,
+                                    active_perception=active_perception,
+                                )
+
+                                verify_scene(recovered.frame, refreshed.frame)
+
+                                if (
+                                    refreshed_state.ready_to_plan
+                                    and refreshed_state.pigs
+                                ):
+                                    confirmed_pigs = len(refreshed_state.pigs)
+                                    pig_source = "active_refresh"
+                                    updated = refreshed_state
+                                    recovered = refreshed
+
+                            except (RuntimeError, TimeoutError) as error:
+                                latest = session.game.detect_state()
+
+                                if (
+                                    latest.state.terminal
+                                    or latest.state is GameState.TRANSITION
+                                ):
+                                    raise
+
+                                print(f"Pig refresh incomplete: {error}")
+
                     launch_supported = (
-                        counts is not None
-                        and counts.birds == len(state.birds) - 1
+                        inventory is not None
+                        and inventory.birds == initial_bird_count - 1
                         and launch_evidence is not None
                         and launch_evidence.changed
                     )
+
+                    report["post_shot_consensus"] = {
+                        "stable": inventory is not None and confirmed_pigs is not None,
+                        "samples": agreement.samples,
+                        "confidence": agreement.confidence,
+                        "inventory": asdict(inventory)
+                        if inventory is not None
+                        else None,
+                        "confirmed_pigs": confirmed_pigs,
+                        "pig_source": pig_source,
+                    }
+
+                    report["post_shot"]["ready_to_plan"] = (
+                        inventory is not None
+                        and inventory.loaded
+                        and confirmed_pigs is not None
+                        and confirmed_pigs > 0
+                    )
+
+                    if inventory is not None:
+                        report["post_shot"]["birds"] = inventory.birds
+                        report["post_shot"]["blocks"] = inventory.blocks
+
+                    report["post_shot"]["pigs"] = confirmed_pigs
+
+                    print(f"Confirmed remaining pigs: {confirmed_pigs}")
+                    print(f"Pig verification source: {pig_source}")
+
                     snapshot = lifecycle.observe(
                         ShotObservation(
                             timestamp=perf_counter(),
                             settled=report["settled"],
                             launch_detected=launch_supported,
-                            next_bird_loaded=counts.loaded
-                            if counts is not None
+                            next_bird_loaded=inventory.loaded
+                            if inventory is not None
                             else False,
-                            observed_birds=counts.birds if counts is not None else None,
-                            observed_pigs=counts.pigs if counts is not None else None,
-                            observed_blocks=counts.blocks
-                            if counts is not None
+                            observed_birds=inventory.birds
+                            if inventory is not None
+                            else None,
+                            observed_pigs=confirmed_pigs,
+                            observed_blocks=inventory.blocks
+                            if inventory is not None
                             else None,
                         )
                     )
@@ -1319,6 +1514,7 @@ def main():
                     outcome = session.wait_for_outcome(
                         timeout=args.outcome_timeout,
                         transition_seen=True,
+                        observe=terminal_capture.detect_state,
                     )
 
                     report["outcome_state"] = outcome.state.value
@@ -1334,6 +1530,7 @@ def main():
                         outcome = session.wait_for_outcome(
                             timeout=args.outcome_timeout,
                             transition_seen=True,
+                            observe=terminal_capture.detect_state,
                         )
 
                         report["outcome_state"] = outcome.state.value
@@ -1351,7 +1548,7 @@ def main():
                 report["shot_lifecycle"] = asdict(snapshot)
                 report["shot_lifecycle"]["terminal"] = True
                 report["shot_lifecycle"]["ready_for_next_shot"] = False
-                final = session.game.capture()
+                final = terminal_capture.capture()
 
                 save_image(
                     args.output / "result_initial.png",
@@ -1378,7 +1575,7 @@ def main():
                         )
 
                     stabilized = ResultStabilizer().wait(
-                        session.game.capture,
+                        terminal_capture.capture,
                         is_victory=lambda frame: (
                             session.game.detector.detect(frame).state
                             is GameState.VICTORY
@@ -1413,6 +1610,7 @@ def main():
                     raise RuntimeError("Terminal state changed during evaluation")
 
                 report["level_result"] = evaluated.to_dict()
+                report["terminal_focus_recovered"] = terminal_capture.refocused
 
                 print("\n========== LEVEL RESULT ==========")
                 print(f"State: {evaluated.state.value}")

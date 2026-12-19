@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from math import isfinite
 from time import monotonic, sleep
 
@@ -23,6 +24,7 @@ class GameSession:
         timeout: float = 20.0,
         poll_interval: float = 0.2,
         transition_seen: bool = False,
+        observe: Callable[[], StateDetection] | None = None,
     ) -> StateDetection:
         if not isfinite(timeout) or timeout <= 0:
             raise ValueError("Invalid outcome timeout")
@@ -33,7 +35,7 @@ class GameSession:
         deadline = monotonic() + timeout
 
         while monotonic() < deadline:
-            detection = self.game.detect_state()
+            detection = observe() if observe is not None else self.game.detect_state()
             state = detection.state
 
             if state.terminal:

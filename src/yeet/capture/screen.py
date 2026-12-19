@@ -51,4 +51,7 @@ def capture_frame(window: GameWindow) -> np.ndarray:
     if frame is None:
         raise RuntimeError("Failed to decode captured frame")
 
+    if not is_game_focused(window):
+        raise RuntimeError("Angry Birds window is not focused")
+
     return frame

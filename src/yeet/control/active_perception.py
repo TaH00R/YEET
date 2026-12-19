@@ -106,9 +106,7 @@ class ActivePerception:
         self.restored_frame = inspection.restored_frame
 
         result = self.fusion.fuse(
-            pigs,
-            inspection,
-            self.perception.detect,
+            pigs, inspection, self.perception.detect, detect_view=self.perception.detect
         )
 
         self.stats.recovered += result.recovered_count

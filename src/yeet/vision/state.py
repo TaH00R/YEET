@@ -8,6 +8,10 @@ from numpy.typing import NDArray
 
 from yeet.control.coordinates import Point
 from yeet.vision.preprocessing import grayscale
+from yeet.vision.ui_matching import (
+    match_ui_template,
+    reference_size,
+)
 
 
 class GameState(Enum):
@@ -68,6 +72,7 @@ class GameStateDetector:
             raise ValueError("Invalid transition threshold")
 
         self.threshold = threshold
+        self.reference_size = reference_size(directory)
         self.margin = margin
         self.terminal_threshold = terminal_threshold
         self.transition_threshold = transition_threshold
@@ -153,16 +158,23 @@ class GameStateDetector:
 
         cropped = image[top:bottom, left:right]
 
-        if template.shape[0] > cropped.shape[0] or template.shape[1] > cropped.shape[1]:
+        match = match_ui_template(
+            cropped,
+            template,
+            image.shape,
+            self.reference_size,
+        )
+
+        if match is None:
             return None
 
-        match = self._match(cropped, template)
+        confidence, location, (w, h) = match
 
         return TemplateMatch(
-            confidence=match.confidence,
+            confidence=confidence,
             center=Point(
-                match.center.x + left,
-                match.center.y + top,
+                left + location[0] + w / 2,
+                top + location[1] + h / 2,
             ),
         )
 

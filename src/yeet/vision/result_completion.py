@@ -5,6 +5,10 @@ import numpy as np
 from numpy.typing import NDArray
 
 from yeet.vision.result_stability import crop_region
+from yeet.vision.ui_matching import (
+    match_ui_template,
+    reference_size,
+)
 
 
 class ResultCompletionDetector:
@@ -28,6 +32,7 @@ class ResultCompletionDetector:
             raise ValueError("Insufficient template contrast")
 
         self.template = template
+        self.reference_size = reference_size(template_path.parent)
         self.threshold = threshold
 
     def confidence(
@@ -44,20 +49,14 @@ class ResultCompletionDetector:
             cv2.COLOR_BGR2GRAY,
         )
 
-        h, w = self.template.shape
-
-        if h > gray.shape[0] or w > gray.shape[1]:
-            return 0.0
-
-        matches = cv2.matchTemplate(
+        match = match_ui_template(
             gray,
             self.template,
-            cv2.TM_CCOEFF_NORMED,
+            frame.shape,
+            self.reference_size,
         )
 
-        _, maximum, _, _ = cv2.minMaxLoc(matches)
-
-        return float(maximum)
+        return match[0] if match is not None else 0.0
 
     def detected(
         self,

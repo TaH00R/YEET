@@ -146,6 +146,8 @@ class MultiViewPigFusion:
             [np.ndarray],
             tuple[VerifiedEntity, ...],
         ],
+        *,
+        detect_view=None,
     ) -> MultiViewPigResult:
         original = tuple(pig for pig in overview_pigs if pig.kind == "pig")
 
@@ -177,7 +179,13 @@ class MultiViewPigFusion:
 
             processed += 1
 
-            for pig in detect(observation.frame):
+            for pig in (
+                detect(observation.frame)
+                if detect_view is None
+                else detect_view(
+                    observation.frame, view_scale=observation.transform.scale
+                )
+            ):
                 if (
                     pig.kind != "pig"
                     or not isfinite(pig.score)

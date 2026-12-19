@@ -29,16 +29,14 @@ from yeet.control.game import GameController
 from yeet.control.launch_recording import execute_launch, record_controlled_launch
 from yeet.control.launch_verification import LaunchVerifier
 from yeet.control.local_pig_verification import reverify_pig_count
-from yeet.control.post_shot_consensus import (
-    InventoryObservation,
-    resolve_inventory,
-)
-from yeet.control.scene_inventory import (
-    confirm_bird_count,
-    retained_pig_count,
-)
+from yeet.control.mastery import opening_scene, validate_opening
+from yeet.control.scene_inventory import retained_pig_count
 from yeet.control.session import GameSession
 from yeet.control.shot_lifecycle import ShotLifecycle, ShotObservation
+from yeet.control.spatial_inventory import (
+    InventoryFrame,
+    resolve_spatial_inventory,
+)
 from yeet.control.terminal_capture import TerminalCapture
 from yeet.control.timed_mouse import TimedMouseController
 from yeet.control.view_calibration import ViewCalibration
@@ -284,11 +282,14 @@ def prepare_calibrated_scene(
     anchor_tolerance=8.0,
     auto_scale=False,
     active_perception=None,
+    diagnostic_directory=None,
 ):
     if attempts <= 0:
         raise ValueError("Invalid recovery attempt count")
 
     previous_view = None
+    incomplete = False
+    last_reason = "camera_unconfirmed"
 
     if active_perception is not None:
         active_perception.begin_turn()
@@ -297,7 +298,10 @@ def prepare_calibrated_scene(
     for attempt in range(1, attempts + 1):
         print(f"Camera preparation attempt: {attempt}/{attempts}")
 
-        prepared = session.prepare_scene(timeout=timeout)
+        prepared = session.prepare_scene(
+            timeout=timeout,
+            zoom_out=previous_view is None,
+        )
 
         frame = prepared.frame
 
@@ -313,6 +317,12 @@ def prepare_calibrated_scene(
             frame,
             frame_id=frame_id,
         )
+
+        if diagnostic_directory is not None and not state.ready_to_plan:
+            save_image(
+                diagnostic_directory / f"attempt_{attempt:02d}.png",
+                frame,
+            )
 
         if state.slingshot is None:
             previous_view = None
@@ -365,6 +375,7 @@ def prepare_calibrated_scene(
                 continue
 
         elif not calibration.matches_scale(observed_scale):
+            previous_view = None
             print(f"Unexpected scale: {observed_scale:.4f}; recovering camera")
             continue
 
@@ -389,8 +400,15 @@ def prepare_calibrated_scene(
             )
 
             if anchor_error > anchor_tolerance:
+                previous_view = None
                 print(f"Anchor drift: {anchor_error:.3f} px; recovering camera")
                 continue
+
+        previous_view = (
+            observed_scale,
+            visual_anchor.x,
+            visual_anchor.y,
+        )
 
         state = replace(
             state,
@@ -436,7 +454,17 @@ def prepare_calibrated_scene(
             )
 
         if not state.ready_to_plan:
-            print("Camera stable but perception incomplete; reobserving")
+            incomplete = True
+
+            last_reason = (
+                "loaded_bird_unverified"
+                if state.loaded_bird is None
+                else "pigs_unverified"
+                if not state.pigs
+                else "world_not_ready"
+            )
+
+            print(f"Camera stable; reobserving without zoom: {last_reason}")
 
             if frame_id == 2 and not state.pigs:
                 detection = session.game.detect_state()
@@ -444,7 +472,6 @@ def prepare_calibrated_scene(
                 if detection.state is GameState.TRANSITION or detection.state.terminal:
                     raise RuntimeError("Outcome changed during perception")
 
-            previous_view = None
             continue
 
         print(f"Visual anchor: {visual_anchor}")
@@ -452,6 +479,11 @@ def prepare_calibrated_scene(
         print("Camera calibration verified")
 
         return prepared, state
+
+    if incomplete and previous_view is not None:
+        raise RuntimeError(
+            f"Calibrated view ready but perception unresolved: {last_reason}"
+        )
 
     raise RuntimeError("Unable to restore calibrated gameplay view")
 
@@ -555,7 +587,7 @@ def main():
     parser.add_argument(
         "--camera-attempts",
         type=int,
-        default=6,
+        default=10,
     )
 
     parser.add_argument(
@@ -610,6 +642,11 @@ def main():
         "--expected-birds",
         type=int,
         default=None,
+    )
+
+    parser.add_argument(
+        "--opening-guard",
+        type=Path,
     )
 
     args = parser.parse_args()
@@ -743,6 +780,7 @@ def main():
         anchor_tolerance=args.anchor_tolerance,
         auto_scale=args.expected_sling_scale is None,
         active_perception=active_perception,
+        diagnostic_directory=args.output / "preparation",
     )
 
     frame = prepared.frame
@@ -754,7 +792,7 @@ def main():
 
     verify_window(window)
 
-    args.output.mkdir(parents=True)
+    args.output.mkdir(parents=True, exist_ok=True)
 
     save_image(args.output / "before.png", frame)
 
@@ -772,6 +810,19 @@ def main():
     )
 
     planning_state = canonical.state
+
+    opening = None
+
+    if args.opening_guard is not None:
+        opening = opening_scene(planning_state)
+
+        (args.output / "opening_scene.json").write_text(json.dumps(opening, indent=2))
+
+        guard = json.loads(args.opening_guard.read_text(encoding="utf-8"))
+
+        validate_opening(opening, guard)
+
+        print("Opening scene validated")
 
     print(f"Estimated screen ground: {ground_y:.2f}")
     print(f"Canonical ground: {canonical.ground_y:.2f}")
@@ -1007,6 +1058,7 @@ def main():
         "ground_y": ground_y,
         "canonical_ground_y": canonical.ground_y,
         "coordinate_system": "canonical",
+        "opening_scene": opening,
         "canonical_resolution": [
             planning_state.frame_size.width,
             planning_state.frame_size.height,
@@ -1049,9 +1101,14 @@ def main():
         return
 
     print("\\n========== INITIAL INVENTORY CONFIRMATION ==========")
-    inventory_observations = [len(state.birds)]
+    initial_frames = [
+        InventoryFrame.from_state(
+            state,
+            check_blocks=False,
+        )
+    ]
 
-    for inventory_index in range(7):
+    for inventory_index in range(11):
         inventory_frame = session.game.capture()
 
         if session.game.detector.detect(inventory_frame).state is not GameState.PLAYING:
@@ -1065,22 +1122,68 @@ def main():
             frame_id=20 + inventory_index,
         )
 
-        loaded = inventory_state.loaded_bird
+        initial_frames.append(
+            InventoryFrame.from_state(
+                inventory_state,
+                check_blocks=False,
+            )
+        )
 
-        if loaded is not None and loaded.species == state.loaded_bird.species:
-            inventory_observations.append(len(inventory_state.birds))
+        initial_agreement = resolve_spatial_inventory(
+            tuple(initial_frames),
+            minimum_track_support=(3 if args.expected_birds is None else 2),
+        )
+
+        candidate = initial_agreement.observation
+        minimum_frames = 8 if args.expected_birds is None else 4
+
+        print(
+            f"Initial inventory {len(initial_frames)}: "
+            f"reason={initial_agreement.reason} "
+            f"support={initial_agreement.support}/{len(initial_frames)} "
+            f"queue={initial_agreement.queue_support}"
+        )
+
+        if (
+            len(initial_frames) >= minimum_frames
+            and candidate is not None
+            and candidate.loaded_species == state.loaded_bird.species.value
+            and (args.expected_birds is None or candidate.birds == args.expected_birds)
+        ):
+            break
 
         sleep(0.08)
 
-    initial_bird_count = confirm_bird_count(
-        tuple(inventory_observations),
+    inventory_observations = [sample.birds for sample in initial_frames]
+
+    initial_inventory = initial_agreement.observation
+
+    initial_bird_count = (
+        initial_inventory.birds
+        if initial_inventory is not None
+        and initial_inventory.loaded_species == state.loaded_bird.species.value
+        else None
     )
+
+    print(f"Initial queue support: {initial_agreement.queue_support}")
 
     print(f"Inventory observations: {inventory_observations}")
     print(f"Confirmed initial birds: {initial_bird_count}")
 
+    report["initial_inventory_frames"] = [asdict(sample) for sample in initial_frames]
+
+    report["initial_inventory_consensus"] = asdict(
+        initial_agreement,
+    )
+
+    save_report()
+
     if initial_bird_count is None:
-        raise RuntimeError("Initial bird inventory remains uncertain")
+        raise RuntimeError(
+            f"Initial bird inventory remains uncertain: "
+            f"{initial_agreement.reason}; "
+            f"support={initial_agreement.support}/{len(initial_frames)}"
+        )
 
     if args.expected_birds is not None and initial_bird_count != args.expected_birds:
         raise RuntimeError(
@@ -1091,6 +1194,7 @@ def main():
     report["planning_bird_count"] = len(state.birds)
     report["bird_count"] = initial_bird_count
     report["initial_inventory_observations"] = inventory_observations
+    report["initial_queue_support"] = initial_agreement.queue_support
 
     lifecycle = ShotLifecycle(initial_bird_count, initially_loaded=True)
     launch_verifier = LaunchVerifier()
@@ -1123,7 +1227,10 @@ def main():
     verify_scene(frame, current)
 
     launch_reference = current.copy()
-    loaded_bbox = state.loaded_bird.bbox
+    loaded_bbox = initial_agreement.loaded_box
+
+    if loaded_bbox is None:
+        raise RuntimeError("Confirmed loaded bird box unavailable")
     launch_bbox = (
         int(loaded_bbox.x),
         int(loaded_bbox.y),
@@ -1299,12 +1406,12 @@ def main():
                     print("\n========== INVENTORY RECONCILIATION ==========")
 
                     samples = []
-                    agreement = resolve_inventory(())
+                    agreement = resolve_spatial_inventory(())
                     observation_frame = None
                     observation_state = None
                     scene_consistent = True
 
-                    for observation_index in range(7):
+                    for observation_index in range(9):
                         observation_frame = session.game.capture()
 
                         if (
@@ -1326,29 +1433,29 @@ def main():
                             frame_id=30 + observation_index,
                         )
 
-                        loaded = observation_state.loaded_bird
-
                         samples.append(
-                            InventoryObservation(
-                                birds=len(observation_state.birds),
-                                blocks=len(observation_state.blocks),
-                                loaded_species=(
-                                    loaded.species.value if loaded is not None else None
-                                ),
+                            InventoryFrame.from_state(
+                                observation_state,
                             )
                         )
 
-                        agreement = resolve_inventory(tuple(samples))
+                        agreement = resolve_spatial_inventory(
+                            tuple(samples),
+                        )
+
+                        fused = agreement.observation
 
                         print(
                             f"Inventory observation {observation_index + 1}: "
-                            f"birds={samples[-1].birds} "
+                            f"raw={samples[-1].birds} "
+                            f"fused={fused.birds if fused is not None else None} "
                             f"blocks={samples[-1].blocks} "
                             f"loaded={samples[-1].loaded_species} "
-                            f"agreement={agreement.confidence:.2%}"
+                            f"context agreement={agreement.confidence:.2%} "
+                            f"queue support={agreement.queue_support} reason={agreement.reason}"
                         )
 
-                        if agreement.stable and agreement.samples >= 4:
+                        if fused is not None and fused.birds == initial_bird_count - 1:
                             break
 
                         sleep(0.08)
@@ -1451,6 +1558,8 @@ def main():
                         "stable": inventory is not None and confirmed_pigs is not None,
                         "samples": agreement.samples,
                         "confidence": agreement.confidence,
+                        "raw_bird_counts": [sample.birds for sample in samples],
+                        "queue_support": agreement.queue_support,
                         "inventory": asdict(inventory)
                         if inventory is not None
                         else None,
@@ -1494,7 +1603,7 @@ def main():
                     report["shot_lifecycle"] = asdict(snapshot)
                     print(f"Shot phase: {snapshot.phase.value}")
                     print(f"Launch confirmed: {snapshot.launch_confirmed}")
-                    print(f"Expected birds: {snapshot.available_birds}")
+                    print(f"Expected birds after launch: {initial_bird_count - 1}")
                     print(f"Observed birds: {snapshot.observed_birds}")
                     print(f"Inventory consistent: {snapshot.inventory_consistent}")
                     print(f"Ready for next shot: {snapshot.ready_for_next_shot}")

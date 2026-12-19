@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from math import isfinite
+from math import hypot, isfinite
 
 import numpy as np
 
@@ -164,10 +164,13 @@ class EntityVerifier:
         classifier: OptimizedAppearanceClassifier,
         config: EntityVerificationConfig | None = None,
         policy=None,
+        *,
+        loaded_classifier=None,
     ):
         self.classifier = classifier
         self.config = config or EntityVerificationConfig()
         self.policy = policy
+        self.loaded_classifier = loaded_classifier
 
     def _deduplicate_candidates(
         self,
@@ -232,6 +235,148 @@ class EntityVerifier:
         )
 
         return tuple(retained), duplicates
+
+    def _recover_loaded(
+        self,
+        image,
+        slingshot,
+        verified,
+        rejected,
+        pig_candidates,
+        terrain_mask,
+    ):
+        if self.loaded_classifier is None or self.policy is None or slingshot is None:
+            return 0
+
+        if any(entity.context == "loaded" for entity in verified):
+            return 0
+
+        extent = max(slingshot.bbox[2:])
+        ax, ay = slingshot.anchor
+        height, width = image.shape[:2]
+
+        if extent <= 0 or not 0 <= ax < width or not 0 <= ay < height:
+            return 0
+
+        def near_anchor(bbox):
+            x, y, w, h = bbox
+            return hypot(x + w / 2 - ax, y + h / 2 - ay) <= extent * 0.22
+
+        support = [
+            item
+            for item in rejected
+            if item.reason
+            in (
+                "loaded_species_conflict",
+                "loaded_low_score",
+                "loaded_ambiguous",
+                "loaded_fragment",
+            )
+            and item.candidate.kind != "pig"
+            and min(item.candidate.bbox[2:]) >= extent * 0.08
+            and extent * 0.10 <= max(item.candidate.bbox[2:]) <= extent * 0.65
+            and near_anchor(item.candidate.bbox)
+        ]
+
+        if not support:
+            return 0
+
+        size = max(
+            round(extent * 0.26),
+            max(max(item.candidate.bbox[2:]) for item in support),
+        )
+
+        x = round(ax - size / 2)
+        y = round(ay - size / 2)
+
+        if size < 6 or x < 0 or y < 0 or x + size > width or y + size > height:
+            return 0
+
+        result = self.loaded_classifier.classify(
+            image,
+            (x, y, size, size),
+        )
+
+        best = result.best
+
+        if (
+            best is None
+            or best.species == "pig"
+            or not isfinite(best.score)
+            or not isfinite(result.margin)
+            or best.score < 0.76
+            or result.margin < 0.04
+            or not near_anchor(best.bbox)
+        ):
+            return result.comparisons
+
+        bx, by, bw, bh = best.bbox
+
+        if (
+            bx < 0
+            or by < 0
+            or bw <= 0
+            or bh <= 0
+            or bx + bw > width
+            or by + bh > height
+            or not extent * 0.16 <= max(bw, bh) <= extent * 0.65
+            or any(
+                bbox_iou(best.bbox, entity.bbox) > self.config.entity_iou
+                for entity in verified
+            )
+        ):
+            return result.comparisons
+
+        for item in support:
+            candidate = item.candidate
+
+            if candidate.kind != best.species:
+                continue
+
+            cx, cy, cw, ch = candidate.bbox
+
+            overlap = max(
+                0,
+                min(cx + cw, bx + bw) - max(cx, bx),
+            ) * max(
+                0,
+                min(cy + ch, by + bh) - max(cy, by),
+            )
+
+            if overlap < 0.65 * cw * ch:
+                continue
+
+            decision = self.policy.evaluate(
+                candidate=candidate,
+                species=best.species,
+                bbox=best.bbox,
+                score=best.score,
+                margin=result.margin,
+                slingshot=slingshot,
+                pig_candidates=pig_candidates,
+                terrain_mask=terrain_mask,
+            )
+
+            if not decision.accepted or decision.context != "loaded":
+                continue
+
+            verified.append(
+                VerifiedEntity(
+                    kind=best.species,
+                    bbox=best.bbox,
+                    score=best.score,
+                    margin=result.margin,
+                    sprite_name=best.sprite_name,
+                    original_kind=candidate.kind,
+                    original_bbox=candidate.bbox,
+                    context="loaded",
+                )
+            )
+
+            rejected.remove(item)
+            break
+
+        return result.comparisons
 
     def verify(
         self,
@@ -386,6 +531,15 @@ class EntityVerifier:
                     context=context,
                 )
             )
+
+        comparisons += self._recover_loaded(
+            image,
+            slingshot,
+            verified,
+            rejected,
+            pig_candidates,
+            terrain_mask,
+        )
 
         entities, entity_duplicates = self._deduplicate_entities(verified)
 

@@ -214,3 +214,21 @@ def test_invalid_wait_configuration(
 
     with pytest.raises(ValueError):
         session.wait_for_outcome(**kwargs)
+
+
+def test_prepare_scene_preserves_camera(controllers):
+    session, game, camera, stabilizer = controllers
+
+    game.detect_state.return_value = detection(
+        GameState.PLAYING,
+    )
+
+    result = session.prepare_scene(
+        zoom_out=False,
+    )
+
+    game.ensure_playing.assert_called_once()
+    camera.zoom_out.assert_not_called()
+    stabilizer.wait.assert_called_once()
+
+    assert result is stabilizer.wait.return_value

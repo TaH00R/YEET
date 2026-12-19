@@ -62,6 +62,191 @@ def red_profile() -> BirdProfile:
     )
 
 
+def yellow_profile() -> BirdProfile:
+    return BirdProfile(
+        kind=BirdType.YELLOW,
+        colors=HSVRange(
+            hue_min=22,
+            hue_max=35,
+            saturation_min=130,
+            value_min=140,
+        ),
+        constraints=ShapeConstraints(
+            min_area=45,
+            max_area=1800,
+            min_aspect=0.45,
+            max_aspect=1.65,
+            min_fill=0.25,
+            min_circularity=0.20,
+            min_solidity=0.50,
+        ),
+        opening_size=3,
+    )
+
+
+def blue_profile() -> BirdProfile:
+    return BirdProfile(
+        kind=BirdType.BLUE,
+        colors=HSVRange(
+            hue_min=90,
+            hue_max=120,
+            saturation_min=130,
+            value_min=100,
+        ),
+        constraints=ShapeConstraints(
+            min_area=20,
+            max_area=600,
+            min_aspect=0.55,
+            max_aspect=1.65,
+            min_fill=0.35,
+            min_circularity=0.35,
+            min_solidity=0.60,
+        ),
+        opening_size=3,
+    )
+
+
+def black_profile() -> BirdProfile:
+    return BirdProfile(
+        kind=BirdType.BLACK,
+        colors=HSVRange(
+            saturation_max=100,
+            value_min=12,
+            value_max=65,
+        ),
+        constraints=ShapeConstraints(
+            min_area=100,
+            max_area=3500,
+            min_aspect=0.65,
+            max_aspect=1.50,
+            min_fill=0.45,
+            min_circularity=0.45,
+            min_solidity=0.70,
+        ),
+    )
+
+
+def white_profile() -> BirdProfile:
+    return BirdProfile(
+        kind=BirdType.WHITE,
+        colors=HSVRange(
+            saturation_max=45,
+            value_min=205,
+        ),
+        constraints=ShapeConstraints(
+            min_area=100,
+            max_area=3000,
+            min_aspect=0.50,
+            max_aspect=1.40,
+            min_fill=0.40,
+            min_circularity=0.35,
+            min_solidity=0.65,
+        ),
+    )
+
+
+def green_profile() -> BirdProfile:
+    return BirdProfile(
+        kind=BirdType.GREEN,
+        colors=HSVRange(
+            hue_min=45,
+            hue_max=85,
+            saturation_min=120,
+            value_min=90,
+        ),
+        constraints=ShapeConstraints(
+            min_area=60,
+            max_area=2200,
+            min_aspect=0.65,
+            max_aspect=2.20,
+            min_fill=0.25,
+            min_circularity=0.20,
+            min_solidity=0.45,
+        ),
+        opening_size=3,
+    )
+
+
+def terence_profile() -> BirdProfile:
+    return BirdProfile(
+        kind=BirdType.TERENCE,
+        colors=HSVRange(
+            hue_min=170,
+            hue_max=10,
+            saturation_min=100,
+            value_min=45,
+            value_max=180,
+        ),
+        constraints=ShapeConstraints(
+            min_area=650,
+            max_area=7000,
+            min_aspect=0.65,
+            max_aspect=1.55,
+            min_fill=0.40,
+            min_circularity=0.40,
+            min_solidity=0.65,
+        ),
+    )
+
+
+def orange_profile() -> BirdProfile:
+    return BirdProfile(
+        kind=BirdType.ORANGE,
+        colors=HSVRange(
+            hue_min=11,
+            hue_max=21,
+            saturation_min=150,
+            value_min=130,
+        ),
+        constraints=ShapeConstraints(
+            min_area=25,
+            max_area=1000,
+            min_aspect=0.55,
+            max_aspect=1.65,
+            min_fill=0.35,
+            min_circularity=0.30,
+            min_solidity=0.60,
+        ),
+        opening_size=3,
+    )
+
+
+def pink_profile() -> BirdProfile:
+    return BirdProfile(
+        kind=BirdType.PINK,
+        colors=HSVRange(
+            hue_min=145,
+            hue_max=169,
+            saturation_min=70,
+            value_min=140,
+        ),
+        constraints=ShapeConstraints(
+            min_area=40,
+            max_area=1500,
+            min_aspect=0.55,
+            max_aspect=1.65,
+            min_fill=0.30,
+            min_circularity=0.30,
+            min_solidity=0.55,
+        ),
+        opening_size=3,
+    )
+
+
+def universal_profiles() -> tuple[BirdProfile, ...]:
+    return (
+        red_profile(),
+        yellow_profile(),
+        blue_profile(),
+        black_profile(),
+        white_profile(),
+        green_profile(),
+        terence_profile(),
+        orange_profile(),
+        pink_profile(),
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class BirdDetectorConfig:
     profiles: tuple[BirdProfile, ...] = field(default_factory=lambda: (red_profile(),))

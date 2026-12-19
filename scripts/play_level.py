@@ -362,6 +362,157 @@ def prepare_calibrated_scene(
     raise RuntimeError("Unable to restore calibrated gameplay view")
 
 
+def contextual_shadow(
+    args,
+    state,
+    frame,
+    session,
+    engine_factory,
+    calibration,
+    result,
+    best,
+    launch_model,
+    position_model,
+    gravity,
+):
+    from dataclasses import asdict
+
+    from yeet.planning.contextual_memory import ContextualShotMemory, encode_state
+    from yeet.planning.world_shadow import WorldShadow, rank_shadow
+    from yeet.vision.adaptive_terrain import AdaptiveTerrainSegmenter
+    from yeet.world.geometry import Point as WorldPoint
+
+    started = perf_counter()
+    shadow = WorldShadow(args.level_id, state, available=args.shadow_available_birds)
+    engine = engine_factory()
+    warnings = []
+    for index in range(2):
+        try:
+            current = session.game.capture()
+            if session.game.detector.detect(current).state is not GameState.PLAYING:
+                raise RuntimeError("Game is no longer playing")
+            verify_scene(frame, current)
+            observed = analyze(engine, current, state.frame_id + index + 1)
+            sling = observed.slingshot
+            if sling is None or sling.reused:
+                raise ValueError("Fresh slingshot unavailable")
+            active = replace(
+                calibration,
+                scale=sling.scale,
+                anchor_offset_x=calibration.anchor_offset_x * sling.scale,
+                anchor_offset_y=calibration.anchor_offset_y * sling.scale,
+            )
+            x, y = active.corrected_anchor(sling.anchor.x, sling.anchor.y)
+            observed = replace(
+                observed,
+                slingshot=replace(sling, anchor=WorldPoint(x, y)),
+            )
+            shadow.observe(observed)
+        except (RuntimeError, ValueError) as error:
+            warnings.append(str(error))
+            break
+
+    memory = ContextualShotMemory()
+    if args.contextual_memory is not None:
+        memory.load(args.contextual_memory)
+
+    eligible = [best]
+    seen = {best.candidate.candidate_id}
+    for item in result.planning.ranking.evaluations:
+        candidate = item.candidate
+        if (
+            candidate.candidate_id in seen
+            or item.reward <= 0
+            or candidate.pullback_distance <= 0
+        ):
+            continue
+        if any(
+            abs(candidate.pullback_distance - distance) <= 1.0
+            and abs(candidate.pullback_angle - angle) <= 1.0
+            for distance, angle in args.exclude_shot
+        ):
+            continue
+        eligible.append(item)
+        seen.add(candidate.candidate_id)
+
+    ranked = rank_shadow(shadow.scene, eligible, memory)
+    terrain = AdaptiveTerrainSegmenter().reconstruct(
+        cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    )
+    diagnostics = terrain.diagnostics
+    coordinates = state.slingshot.coordinates
+    collisions = {}
+    for item in (
+        best,
+        next(
+            evaluation
+            for evaluation in eligible
+            if evaluation.candidate.candidate_id == ranked[0].candidate_id
+        ),
+    ):
+        candidate = item.candidate
+        if candidate.candidate_id in collisions:
+            continue
+        angle = radians(candidate.pullback_angle)
+        pullback = WorldPoint(
+            candidate.pullback_distance * cos(angle),
+            candidate.pullback_distance * sin(angle),
+        )
+        origin = position_model.predict(pullback)
+        velocity = launch_model.predict(pullback)
+        path = []
+        for index in range(201):
+            t = candidate.flight_time * index / 200
+            path.append(
+                coordinates.to_screen(
+                    WorldPoint(
+                        origin.x + velocity.x * t,
+                        origin.y + velocity.y * t - 0.5 * gravity * t**2,
+                    )
+                )
+            )
+        collision = terrain.terrain.trajectory_collision(
+            path,
+            result.radius * coordinates.scale,
+        )
+        collisions[candidate.candidate_id] = {
+            "status": collision.status.value if diagnostics.reliable else "unknown",
+            "raw_status": collision.status.value,
+        }
+
+    save_image(args.output / "shadow_terrain.png", terrain.terrain.mask * 255)
+    report = {
+        "mode": "observe",
+        "scene": encode_state(shadow.scene),
+        "world": shadow.to_dict(),
+        "warnings": warnings,
+        "memory_records": len(memory),
+        "eligible": len(eligible),
+        "selected_candidate": best.candidate.candidate_id,
+        "recommended_candidate": ranked[0].candidate_id,
+        "recommendation_advisory": True,
+        "top_candidates": [asdict(item) for item in ranked[:10]],
+        "terrain": {
+            "reliable": diagnostics.reliable,
+            "coverage": diagnostics.coverage,
+            "profile_coverage": diagnostics.profile_coverage,
+            "warnings": diagnostics.warnings,
+            "collisions": collisions,
+        },
+        "elapsed_ms": (perf_counter() - started) * 1000,
+    }
+    print("\n========== CONTEXTUAL SHADOW ==========")
+    print(f"World: {report['world']}")
+    print(f"Memory records: {len(memory)}")
+    print(f"Candidates: {len(eligible)}")
+    print(f"Baseline: {report['selected_candidate']}")
+    print(f"Shadow recommendation: {report['recommended_candidate']}")
+    print(f"Terrain: {report['terrain']}")
+    print(f"Shadow: {report['elapsed_ms']:.3f} ms")
+    print("Preserving original strategy selection")
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser()
 
@@ -512,7 +663,17 @@ def main():
         default=8.0,
     )
 
+    parser.add_argument("--contextual-shadow", action="store_true")
+    parser.add_argument("--level-id")
+    parser.add_argument("--contextual-memory", type=Path)
+    parser.add_argument("--shadow-available-birds", type=int)
+
     args = parser.parse_args()
+
+    if args.contextual_shadow and not args.level_id:
+        parser.error("--contextual-shadow requires --level-id")
+    if args.shadow_available_birds is not None and args.shadow_available_birds <= 0:
+        parser.error("Available bird count must be positive")
 
     if not isfinite(args.anchor_tolerance) or args.anchor_tolerance <= 0:
         parser.error("Invalid anchor tolerance")
@@ -826,6 +987,33 @@ def main():
 
         dynamic_report["selected_candidate"] = best.candidate.candidate_id
 
+    shadow_report = None
+    if args.contextual_shadow:
+        try:
+            shadow_report = contextual_shadow(
+                args,
+                state,
+                frame,
+                session,
+                engine_factory,
+                calibration,
+                result,
+                best,
+                launch_model,
+                position_model,
+                gravity,
+            )
+        except (
+            RuntimeError,
+            ValueError,
+            OSError,
+            KeyError,
+            TypeError,
+            cv2.error,
+        ) as error:
+            shadow_report = {"mode": "observe", "error": str(error)}
+            print(f"Contextual shadow unavailable: {error}")
+
     shot = best.candidate
 
     anchor = Point(
@@ -900,6 +1088,7 @@ def main():
         "experience_count": len(experiences),
         "level_result": None,
         "dynamic_ranking": dynamic_report,
+        "contextual_shadow": shadow_report,
         "shot": {
             "target_id": shot.target_id,
             "distance": shot.pullback_distance,

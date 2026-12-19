@@ -85,3 +85,5 @@ data/calibration/*
 !data/calibration/score_digits/
 data/calibration/score_digits/*
 !data/calibration/score_digits/train/
+
+/data/assets/game_sprites/

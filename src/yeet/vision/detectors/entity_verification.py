@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from math import hypot, isfinite
+from statistics import median
 
 import numpy as np
 
@@ -158,6 +159,56 @@ def entity_order(entity):
     )
 
 
+def infer_scene_sprite_scale(entities, templates):
+    lookup = {(sprite.species, sprite.name): sprite for sprite in templates}
+
+    estimates = []
+    retained = []
+
+    for entity in entities:
+        if (
+            entity.context != "queue"
+            or entity.kind != entity.original_kind
+            or entity.score < 0.82
+            or entity.margin < 0.025
+        ):
+            continue
+
+        if any(bbox_iou(entity.bbox, other.bbox) > 0.35 for other in retained):
+            continue
+
+        sprite = lookup.get((entity.kind, entity.sprite_name))
+
+        if sprite is None:
+            continue
+
+        native_extent = max(
+            sprite.width,
+            sprite.height,
+        )
+
+        observed_extent = max(entity.bbox[2:])
+
+        if native_extent <= 0 or observed_extent <= 0:
+            continue
+
+        estimates.append(observed_extent / native_extent)
+
+        retained.append(entity)
+
+    if len(estimates) < 2:
+        return None
+
+    center = median(estimates)
+
+    consistent = [scale for scale in estimates if 0.80 <= scale / center <= 1.20]
+
+    if len(consistent) < 2 or len(consistent) / len(estimates) < 0.75:
+        return None
+
+    return float(median(consistent))
+
+
 class EntityVerifier:
     def __init__(
         self,
@@ -166,11 +217,15 @@ class EntityVerifier:
         policy=None,
         *,
         loaded_classifier=None,
+        occluded_classifier=None,
+        scene_scale_classifier=None,
     ):
         self.classifier = classifier
         self.config = config or EntityVerificationConfig()
         self.policy = policy
         self.loaded_classifier = loaded_classifier
+        self.occluded_classifier = occluded_classifier
+        self.scene_scale_classifier = scene_scale_classifier
 
     def _deduplicate_candidates(
         self,
@@ -244,8 +299,16 @@ class EntityVerifier:
         rejected,
         pig_candidates,
         terrain_mask,
+        *,
+        occluded=False,
+        physical_scale=None,
     ):
-        if self.loaded_classifier is None or self.policy is None or slingshot is None:
+        classifier = self.occluded_classifier if occluded else self.loaded_classifier
+
+        if physical_scale is not None:
+            classifier = self.scene_scale_classifier
+
+        if classifier is None or self.policy is None or slingshot is None:
             return 0
 
         if any(entity.context == "loaded" for entity in verified):
@@ -260,7 +323,14 @@ class EntityVerifier:
 
         def near_anchor(bbox):
             x, y, w, h = bbox
-            return hypot(x + w / 2 - ax, y + h / 2 - ay) <= extent * 0.22
+
+            return (
+                hypot(
+                    x + w / 2 - ax,
+                    y + h / 2 - ay,
+                )
+                <= extent * 0.22
+            )
 
         support = [
             item
@@ -286,64 +356,263 @@ class EntityVerifier:
             max(max(item.candidate.bbox[2:]) for item in support),
         )
 
-        x = round(ax - size / 2)
-        y = round(ay - size / 2)
-
-        if size < 6 or x < 0 or y < 0 or x + size > width or y + size > height:
-            return 0
-
-        result = self.loaded_classifier.classify(
-            image,
-            (x, y, size, size),
+        expanded_size = min(
+            round(size * 1.15),
+            int(extent * 0.65),
         )
 
-        best = result.best
+        sizes = (size,)
 
+        if expanded_size > size and not occluded and physical_scale is None:
+            sizes = (size, expanded_size)
+
+        comparisons = 0
+
+        for index, search_size in enumerate(sizes):
+            x = round(ax - search_size / 2)
+            y = round(ay - search_size / 2)
+
+            if (
+                search_size < 6
+                or x < 0
+                or y < 0
+                or x + search_size > width
+                or y + search_size > height
+            ):
+                return comparisons
+
+            if physical_scale is None:
+                result = classifier.classify(
+                    image,
+                    (x, y, search_size, search_size),
+                )
+            else:
+                result = classifier.classify(
+                    image,
+                    (x, y, search_size, search_size),
+                    physical_scale=physical_scale,
+                )
+
+                if not result.alternatives:
+                    return comparisons + result.comparisons
+
+            comparisons += result.comparisons
+
+            best = result.best
+
+            if (
+                best is None
+                or best.species == "pig"
+                or not isfinite(best.score)
+                or not isfinite(result.margin)
+                or best.score < 0.76
+                or result.margin < 0.025
+                or not near_anchor(best.bbox)
+            ):
+                return comparisons
+
+            bx, by, bw, bh = best.bbox
+
+            if (
+                bx < 0
+                or by < 0
+                or bw <= 0
+                or bh <= 0
+                or bx + bw > width
+                or by + bh > height
+                or not extent * 0.16 <= max(bw, bh) <= extent * 0.65
+                or any(
+                    bbox_iou(best.bbox, entity.bbox) > self.config.entity_iou
+                    for entity in verified
+                )
+            ):
+                return comparisons
+
+            retry = False
+
+            for item in support:
+                candidate = item.candidate
+
+                if candidate.kind != best.species:
+                    continue
+
+                cx, cy, cw, ch = candidate.bbox
+
+                overlap = max(
+                    0,
+                    min(cx + cw, bx + bw) - max(cx, bx),
+                ) * max(
+                    0,
+                    min(cy + ch, by + bh) - max(cy, by),
+                )
+
+                if overlap < 0.65 * cw * ch:
+                    continue
+
+                decision = self.policy.evaluate(
+                    candidate=candidate,
+                    species=best.species,
+                    bbox=best.bbox,
+                    score=best.score,
+                    margin=result.margin,
+                    slingshot=slingshot,
+                    pig_candidates=pig_candidates,
+                    terrain_mask=terrain_mask,
+                )
+
+                if not decision.accepted or decision.context != "loaded":
+                    continue
+
+                if result.margin < 0.04:
+                    retry = index == 0
+                    break
+
+                verified.append(
+                    VerifiedEntity(
+                        kind=best.species,
+                        bbox=best.bbox,
+                        score=best.score,
+                        margin=result.margin,
+                        sprite_name=best.sprite_name,
+                        original_kind=candidate.kind,
+                        original_bbox=candidate.bbox,
+                        context="loaded",
+                    )
+                )
+
+                rejected.remove(item)
+
+                return comparisons
+
+            if not retry:
+                return comparisons
+
+        return comparisons
+
+    def _recover_scene_scaled_queue(
+        self,
+        image,
+        slingshot,
+        verified,
+        rejected,
+        pig_candidates,
+        terrain_mask,
+        scene_scale,
+    ):
         if (
-            best is None
-            or best.species == "pig"
-            or not isfinite(best.score)
-            or not isfinite(result.margin)
-            or best.score < 0.76
-            or result.margin < 0.04
-            or not near_anchor(best.bbox)
+            self.scene_scale_classifier is None
+            or self.policy is None
+            or slingshot is None
         ):
-            return result.comparisons
+            return 0
 
-        bx, by, bw, bh = best.bbox
+        extent = max(slingshot.bbox[2:])
 
-        if (
-            bx < 0
-            or by < 0
-            or bw <= 0
-            or bh <= 0
-            or bx + bw > width
-            or by + bh > height
-            or not extent * 0.16 <= max(bw, bh) <= extent * 0.65
-            or any(
-                bbox_iou(best.bbox, entity.bbox) > self.config.entity_iou
-                for entity in verified
-            )
-        ):
-            return result.comparisons
+        if extent <= 0:
+            return 0
 
-        for item in support:
+        ax, ay = slingshot.anchor
+        config = self.policy.config
+
+        trusted_species = {
+            entity.kind
+            for entity in verified
+            if entity.context == "queue"
+            and entity.kind == entity.original_kind
+            and entity.score >= 0.82
+            and entity.margin >= 0.025
+        }
+
+        comparisons = 0
+        searches = 0
+
+        candidates = sorted(
+            rejected,
+            key=lambda item: candidate_order(item.candidate),
+        )
+
+        for item in candidates:
+            if searches >= 4:
+                break
+
             candidate = item.candidate
 
-            if candidate.kind != best.species:
+            if item.reason not in (
+                "queue_species_conflict",
+                "low_score",
+                "ambiguous",
+            ):
                 continue
 
-            cx, cy, cw, ch = candidate.bbox
+            if candidate.kind not in trusted_species:
+                continue
 
-            overlap = max(
-                0,
-                min(cx + cw, bx + bw) - max(cx, bx),
-            ) * max(
-                0,
-                min(cy + ch, by + bh) - max(cy, by),
+            if item.best_score < 0.66:
+                continue
+
+            x, y, w, h = candidate.bbox
+
+            cx = x + w / 2
+            cy = y + h / 2
+
+            horizontal = abs(cx - ax) / extent
+            vertical = (cy - ay) / extent
+
+            if hypot(cx - ax, cy - ay) <= extent * config.loaded_radius_ratio:
+                continue
+
+            if not (
+                config.queue_min_extent_ratio
+                <= max(w, h) / extent
+                <= config.queue_max_extent_ratio
+            ):
+                continue
+
+            if min(w, h) / extent < config.queue_min_thickness_ratio:
+                continue
+
+            if horizontal > config.queue_max_horizontal_distance:
+                continue
+
+            if not (
+                config.queue_min_vertical_distance
+                <= vertical
+                <= config.queue_max_vertical_distance
+            ):
+                continue
+
+            if any(bbox_iou(candidate.bbox, entity.bbox) > 0.25 for entity in verified):
+                continue
+
+            result = self.scene_scale_classifier.classify(
+                image,
+                candidate.bbox,
+                physical_scale=scene_scale,
             )
 
-            if overlap < 0.65 * cw * ch:
+            searches += 1
+            comparisons += result.comparisons
+
+            best = result.best
+
+            if (
+                best is None
+                or best.species != candidate.kind
+                or not result.alternatives
+                or not isfinite(best.score)
+                or not isfinite(result.margin)
+                or best.score < 0.78
+                or result.margin < config.queue_min_margin
+            ):
+                continue
+
+            if bbox_iou(candidate.bbox, best.bbox) < 0.20:
+                continue
+
+            if any(
+                bbox_iou(best.bbox, entity.bbox) > self.config.entity_iou
+                for entity in verified
+            ):
                 continue
 
             decision = self.policy.evaluate(
@@ -357,7 +626,7 @@ class EntityVerifier:
                 terrain_mask=terrain_mask,
             )
 
-            if not decision.accepted or decision.context != "loaded":
+            if not decision.accepted or decision.context != "queue":
                 continue
 
             verified.append(
@@ -369,14 +638,13 @@ class EntityVerifier:
                     sprite_name=best.sprite_name,
                     original_kind=candidate.kind,
                     original_bbox=candidate.bbox,
-                    context="loaded",
+                    context="queue",
                 )
             )
 
             rejected.remove(item)
-            break
 
-        return result.comparisons
+        return comparisons
 
     def verify(
         self,
@@ -540,6 +808,44 @@ class EntityVerifier:
             pig_candidates,
             terrain_mask,
         )
+
+        comparisons += self._recover_loaded(
+            image,
+            slingshot,
+            verified,
+            rejected,
+            pig_candidates,
+            terrain_mask,
+            occluded=True,
+        )
+
+        if self.scene_scale_classifier is not None:
+            scene_scale = infer_scene_sprite_scale(
+                verified,
+                self.scene_scale_classifier.templates,
+            )
+
+            if scene_scale is not None:
+                comparisons += self._recover_scene_scaled_queue(
+                    image,
+                    slingshot,
+                    verified,
+                    rejected,
+                    pig_candidates,
+                    terrain_mask,
+                    scene_scale,
+                )
+
+                if not any(entity.context == "loaded" for entity in verified):
+                    comparisons += self._recover_loaded(
+                        image,
+                        slingshot,
+                        verified,
+                        rejected,
+                        pig_candidates,
+                        terrain_mask,
+                        physical_scale=scene_scale,
+                    )
 
         entities, entity_duplicates = self._deduplicate_entities(verified)
 

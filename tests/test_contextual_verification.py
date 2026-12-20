@@ -323,3 +323,47 @@ def test_queue_bird_touching_terrain(
 def test_invalid_config(kwargs):
     with pytest.raises(ValueError):
         ContextualVerificationConfig(**kwargs)
+
+
+@pytest.mark.parametrize(
+    ("score", "margin"),
+    (
+        (0.767599, 0.036756),
+        (0.768525, 0.034944),
+    ),
+)
+def test_weak_queue_species_conflict(
+    policy,
+    slingshot,
+    score,
+    margin,
+):
+    result = evaluate(
+        policy,
+        slingshot,
+        kind="green",
+        species="pink",
+        bbox=(324, 817, 19, 13),
+        score=score,
+        margin=margin,
+    )
+
+    assert not result.accepted
+    assert result.reason == "queue_species_conflict"
+
+
+def test_confident_queue_reclassification(
+    policy,
+    slingshot,
+):
+    result = evaluate(
+        policy,
+        slingshot,
+        kind="green",
+        species="pink",
+        bbox=(639, 816, 26, 25),
+        score=0.91,
+        margin=0.12,
+    )
+
+    assert result.accepted

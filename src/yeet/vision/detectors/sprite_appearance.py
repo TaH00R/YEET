@@ -141,6 +141,7 @@ class SpriteAppearanceClassifier:
         species: tuple[str, ...] | None = None,
         *,
         template_indices: tuple[int, ...] | None = None,
+        physical_scale: float | None = None,
     ) -> AppearanceResult:
         if (
             not isinstance(image, np.ndarray)
@@ -150,6 +151,11 @@ class SpriteAppearanceClassifier:
             or image.size == 0
         ):
             raise ValueError("Expected nonempty uint8 BGR image")
+
+        if physical_scale is not None and (
+            not isfinite(physical_scale) or physical_scale <= 0
+        ):
+            raise ValueError("Invalid physical sprite scale")
 
         frame_height, frame_width = image.shape[:2]
 
@@ -192,14 +198,24 @@ class SpriteAppearanceClassifier:
             if allowed is not None and sprite.species not in allowed:
                 continue
 
-            base_scale = max(
-                w / sprite.width,
-                h / sprite.height,
+            base_scale = (
+                max(
+                    w / sprite.width,
+                    h / sprite.height,
+                )
+                if physical_scale is None
+                else physical_scale
+            )
+
+            factors = (
+                self.config.scales
+                if physical_scale is None
+                else (0.85, 0.925, 1.0, 1.075, 1.15)
             )
 
             seen_sizes = set()
 
-            for factor in self.config.scales:
+            for factor in factors:
                 scale = base_scale * factor
 
                 tw = round(sprite.width * scale)

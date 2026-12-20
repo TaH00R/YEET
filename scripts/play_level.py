@@ -35,7 +35,9 @@ from yeet.control.session import GameSession
 from yeet.control.shot_lifecycle import ShotLifecycle, ShotObservation
 from yeet.control.spatial_inventory import (
     InventoryFrame,
+    loaded_region_matches,
     resolve_spatial_inventory,
+    retain_loaded_reference,
 )
 from yeet.control.terminal_capture import TerminalCapture
 from yeet.control.timed_mouse import TimedMouseController
@@ -1108,6 +1110,9 @@ def main():
         )
     ]
 
+    initial_raw_frames = list(initial_frames)
+    retained_loaded_samples = 0
+
     for inventory_index in range(11):
         inventory_frame = session.game.capture()
 
@@ -1122,12 +1127,34 @@ def main():
             frame_id=20 + inventory_index,
         )
 
-        initial_frames.append(
-            InventoryFrame.from_state(
-                inventory_state,
-                check_blocks=False,
-            )
+        raw_inventory = InventoryFrame.from_state(
+            inventory_state,
+            check_blocks=False,
         )
+
+        initial_raw_frames.append(raw_inventory)
+
+        retained_inventory = retain_loaded_reference(
+            reference_image=frame,
+            current_image=inventory_frame,
+            reference=initial_frames[0],
+            observed=raw_inventory,
+            reference_sling=(
+                state.slingshot.bbox if state.slingshot is not None else None
+            ),
+            current_sling=(
+                inventory_state.slingshot.bbox
+                if inventory_state.slingshot is not None
+                else None
+            ),
+        )
+
+        if retained_inventory is not raw_inventory:
+            retained_loaded_samples += 1
+
+            print("Loaded bird retained from verified local appearance")
+
+        initial_frames.append(retained_inventory)
 
         initial_agreement = resolve_spatial_inventory(
             tuple(initial_frames),
@@ -1171,6 +1198,14 @@ def main():
     print(f"Confirmed initial birds: {initial_bird_count}")
 
     report["initial_inventory_frames"] = [asdict(sample) for sample in initial_frames]
+
+    report["initial_raw_inventory_frames"] = [
+        asdict(sample) for sample in initial_raw_frames
+    ]
+
+    report["retained_loaded_samples"] = retained_loaded_samples
+
+    print(f"Retained loaded observations: {retained_loaded_samples}")
 
     report["initial_inventory_consensus"] = asdict(
         initial_agreement,
@@ -1225,6 +1260,13 @@ def main():
         raise RuntimeError("Game state changed before launch")
 
     verify_scene(frame, current)
+
+    if retained_loaded_samples and not loaded_region_matches(
+        frame,
+        current,
+        initial_frames[0].loaded_box,
+    ):
+        raise RuntimeError("Retained loaded bird appearance changed before launch")
 
     launch_reference = current.copy()
     loaded_bbox = initial_agreement.loaded_box

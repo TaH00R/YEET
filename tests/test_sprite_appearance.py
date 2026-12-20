@@ -345,3 +345,30 @@ def test_invalid_bbox(classifier, bbox):
 def test_invalid_config(kwargs):
     with pytest.raises(ValueError):
         AppearanceConfig(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "scale",
+    (0.75, 1.0, 1.25),
+)
+def test_scene_calibrated_recognition(
+    registry,
+    classifier,
+    scale,
+):
+    sprite = registry.get("red")[0]
+
+    image, bbox = render_sprite(
+        sprite,
+        scale=scale,
+    )
+
+    result = classifier.classify(
+        image,
+        bbox,
+        physical_scale=scale,
+    )
+
+    assert result.accepted
+    assert result.species == "red"
+    assert result.best.score > 0.95

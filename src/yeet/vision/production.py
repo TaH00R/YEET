@@ -40,6 +40,9 @@ from yeet.vision.detectors.entity_verification import (
 from yeet.vision.detectors.hybrid_pigs import (
     HybridPigDetector,
 )
+from yeet.vision.detectors.occluded_appearance import (
+    OccludedAppearanceClassifier,
+)
 from yeet.vision.detectors.optimized_appearance import (
     OptimizedAppearanceClassifier,
     ShortlistConfig,
@@ -145,6 +148,13 @@ def create_production_perception(
             classifier.classifier.reference,
             max_entries=128,
         ),
+        occluded_classifier=CachedAppearanceClassifier(
+            OccludedAppearanceClassifier(
+                classifier.classifier.reference,
+            ),
+            max_entries=128,
+        ),
+        scene_scale_classifier=classifier.classifier.reference,
     )
 
     recovery = CachedBirdRecovery(BidirectionalBirdRecovery())

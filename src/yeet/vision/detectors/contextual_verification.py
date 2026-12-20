@@ -23,6 +23,8 @@ class ContextualVerificationConfig:
     loaded_min_margin: float = 0.0
     queue_min_score: float = 0.76
     queue_min_margin: float = 0.025
+    queue_reclassification_min_score: float = 0.80
+    queue_reclassification_min_margin: float = 0.04
     queue_context_min_score: float = 0.80
     queue_context_min_margin: float = 0.0
     queue_fragment_extent_ratio: float = 0.12
@@ -47,6 +49,8 @@ class ContextualVerificationConfig:
             self.loaded_min_margin,
             self.queue_min_score,
             self.queue_min_margin,
+            self.queue_reclassification_min_score,
+            self.queue_reclassification_min_margin,
             self.queue_context_min_score,
             self.queue_context_min_margin,
             self.queue_fragment_extent_ratio,
@@ -346,6 +350,15 @@ class ContextualVerificationPolicy:
                     False,
                     "queue_fragment",
                 )
+
+        if candidate.kind != species and (
+            score < config.queue_reclassification_min_score
+            or margin < config.queue_reclassification_min_margin
+        ):
+            return decision(
+                False,
+                "queue_species_conflict",
+            )
 
         if score < config.queue_min_score:
             recovered = self.queue_recovery.accepts(

@@ -15,6 +15,7 @@ SPECIES = {
     ord("8"): "orange",
     ord("9"): "pink",
     ord("p"): "pig",
+    ord("g"): "slingshot",
 }
 
 WINDOW = "YEET Perception Labeller"
@@ -125,7 +126,7 @@ def label_image(path: Path, destination: Path) -> bool:
             loaded = False
 
         elif key == ord("l"):
-            if selected != "pig":
+            if selected not in ("pig", "slingshot"):
                 loaded = not loaded
 
         elif key == ord("a"):
@@ -168,7 +169,7 @@ def label_image(path: Path, destination: Path) -> bool:
                         x1 - x0,
                         y1 - y0,
                     ],
-                    "loaded": loaded and selected != "pig",
+                    "loaded": loaded and selected not in ("pig", "slingshot"),
                 }
             )
 
@@ -239,6 +240,7 @@ def main() -> None:
     print("8: Orange")
     print("9: Pink")
     print("P: Pig")
+    print("G: Slingshot")
     print("L: Toggle loaded bird")
     print("A: Draw bounding box")
     print("U: Undo")

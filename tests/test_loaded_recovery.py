@@ -1,6 +1,8 @@
+from dataclasses import replace
 from unittest.mock import Mock
 
 import numpy as np
+import pytest
 
 from yeet.vision.detectors.cached_appearance import CachedAppearanceClassifier
 from yeet.vision.detectors.contextual_verification import ContextualVerificationPolicy
@@ -193,3 +195,170 @@ def test_recovery_cache_invalidates_changed_anchor():
     )
 
     assert reference.classify.call_count == 2
+
+
+def test_adaptive_loaded_recovery():
+    image, sling, candidate, _, reference, verifier = setup_case(
+        score=0.762551,
+        margin=0.039401,
+    )
+
+    initial = reference.classify.return_value
+
+    expanded = replace(
+        initial,
+        margin=0.044850,
+    )
+
+    reference.classify.side_effect = (
+        initial,
+        expanded,
+    )
+
+    result = verifier.verify(
+        image,
+        (candidate,),
+        slingshot=sling,
+    )
+
+    assert result.bird_count == 1
+    assert result.birds[0].context == "loaded"
+    assert result.birds[0].kind == "red"
+    assert result.birds[0].margin == pytest.approx(0.044850)
+    assert result.comparisons == 556
+    assert not result.rejected
+
+    calls = reference.classify.call_args_list
+
+    assert len(calls) == 2
+
+    assert calls[0].args[1] == (
+        530,
+        746,
+        23,
+        23,
+    )
+
+    assert calls[1].args[1] == (
+        528,
+        744,
+        26,
+        26,
+    )
+
+
+def test_adaptive_recovery_remains_uncertain():
+    image, sling, candidate, _, reference, verifier = setup_case(
+        score=0.762551,
+        margin=0.039401,
+    )
+
+    result = verifier.verify(
+        image,
+        (candidate,),
+        slingshot=sling,
+    )
+
+    assert result.bird_count == 0
+    assert len(result.rejected) == 1
+    assert reference.classify.call_count == 2
+    assert result.comparisons == 556
+
+
+@pytest.mark.parametrize(
+    ("score", "margin", "matched_kind"),
+    (
+        (0.74, 0.039, "red"),
+        (0.77, 0.020, "red"),
+        (0.77, 0.039, "pig"),
+        (0.77, 0.039, "yellow"),
+    ),
+)
+def test_adaptive_recovery_rejects_invalid_support(
+    score,
+    margin,
+    matched_kind,
+):
+    image, sling, candidate, _, reference, verifier = setup_case(
+        score=score,
+        margin=margin,
+        matched_kind=matched_kind,
+    )
+
+    result = verifier.verify(
+        image,
+        (candidate,),
+        slingshot=sling,
+    )
+
+    assert result.bird_count == 0
+    assert reference.classify.call_count == 1
+
+
+def test_adaptive_recovery_rejects_expanded_species_conflict():
+    image, sling, candidate, _, reference, verifier = setup_case(
+        score=0.762551,
+        margin=0.039401,
+    )
+
+    initial = reference.classify.return_value
+
+    expanded = replace(
+        initial,
+        best=replace(
+            initial.best,
+            species="yellow",
+            score=0.85,
+        ),
+        margin=0.10,
+    )
+
+    reference.classify.side_effect = (
+        initial,
+        expanded,
+    )
+
+    result = verifier.verify(
+        image,
+        (candidate,),
+        slingshot=sling,
+    )
+
+    assert result.bird_count == 0
+    assert reference.classify.call_count == 2
+
+
+def test_adaptive_recovery_uses_cached_hypotheses():
+    image, sling, candidate, _, reference, verifier = setup_case(
+        score=0.762551,
+        margin=0.039401,
+    )
+
+    initial = reference.classify.return_value
+
+    expanded = replace(
+        initial,
+        margin=0.044850,
+    )
+
+    reference.classify.side_effect = (
+        initial,
+        expanded,
+    )
+
+    for _ in range(10):
+        result = verifier.verify(
+            image,
+            (candidate,),
+            slingshot=sling,
+        )
+
+        assert result.bird_count == 1
+
+    assert reference.classify.call_count == 2
+
+    stats = verifier.loaded_classifier.recognition_cache_info()
+
+    assert stats.hits == 18
+    assert stats.misses == 2
+    assert stats.entries == 2

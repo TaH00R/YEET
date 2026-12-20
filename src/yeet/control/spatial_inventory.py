@@ -1,5 +1,7 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import hypot, inf
+
+import numpy as np
 
 from yeet.control.post_shot_consensus import (
     InventoryObservation,
@@ -51,6 +53,85 @@ class SpatialInventoryConsensus:
     @property
     def stable(self) -> bool:
         return self.observation is not None
+
+
+def loaded_region_matches(reference, current, bbox):
+    if bbox is None:
+        return False
+
+    if reference.shape != current.shape:
+        return False
+
+    if (
+        reference.ndim != 3
+        or reference.shape[2] != 3
+        or reference.dtype != np.uint8
+        or current.dtype != np.uint8
+    ):
+        return False
+
+    height, width = reference.shape[:2]
+
+    if bbox.x < 0 or bbox.y < 0 or bbox.right > width or bbox.bottom > height:
+        return False
+
+    first = reference[
+        bbox.y : bbox.bottom,
+        bbox.x : bbox.right,
+    ].astype(np.int16)
+
+    second = current[
+        bbox.y : bbox.bottom,
+        bbox.x : bbox.right,
+    ].astype(np.int16)
+
+    difference = np.abs(first - second).max(axis=2)
+
+    mean = float(difference.mean())
+
+    changed = np.count_nonzero(difference > 24) / difference.size
+
+    return mean <= 8.0 and changed <= 0.10
+
+
+def retain_loaded_reference(
+    reference_image,
+    current_image,
+    reference,
+    observed,
+    reference_sling,
+    current_sling,
+):
+    if observed.loaded_box is not None or observed.loaded_species is not None:
+        return observed
+
+    if (
+        reference.loaded_box is None
+        or reference.loaded_species is None
+        or reference_sling is None
+        or current_sling is None
+        or reference.blocks != observed.blocks
+    ):
+        return observed
+
+    if reference_sling.iou(current_sling) < 0.85:
+        return observed
+
+    if any(box.iou(reference.loaded_box) > 0.15 for box in observed.queue):
+        return observed
+
+    if not loaded_region_matches(
+        reference_image,
+        current_image,
+        reference.loaded_box,
+    ):
+        return observed
+
+    return replace(
+        observed,
+        loaded_box=reference.loaded_box,
+        loaded_species=reference.loaded_species,
+    )
 
 
 def association_cost(

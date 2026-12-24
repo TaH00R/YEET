@@ -94,6 +94,18 @@ wheels = [
 ]
 
 [[package]]
+name = "numpy-typing-compat"
+version = "20261209.2.5"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "numpy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/c2/6d/5a634bada36125d8880d1fdca96fc08985f58172b842ee67fc12ced10716/numpy_typing_compat-20261209.2.5.tar.gz", hash = "sha256:f9d55e8a49c379beed886cd653300a140bd6f65d536ef2d72faba24fdaa6c966", size = 5081, upload-time = "2026-12-09T00:08:10.732Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ec/b0/50d39b3796f04d299d0167b97b6d0a6afee849adb780f25ce1e5a5d6e8cf/numpy_typing_compat-20261209.2.5-py3-none-any.whl", hash = "sha256:abb5b397cb1440f3d92368a08abd3ca5c52aa10a77e543cb78e2846021df77e5", size = 5894, upload-time = "2026-12-09T00:08:05.143Z" },
+]
+
+[[package]]
 name = "opencv-python"
 version = "5.1.0.95"
 source = { registry = "https://pypi.org/simple" }
@@ -111,6 +123,24 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/ae/f0/12cf2079221a98b7849645d2401197d35b66de6c3b4da57c9c9f2efe77fb/opencv_python-5.1.0.95-cp37-abi3-win32.whl", hash = "sha256:c752bbfd6f5e343e039dcedcdbc3832b4f75f0c4f7d1c084e446b911ad97f44a", size = 37231052, upload-time = "2026-11-17T14:37:09.52Z" },
     { url = "https://files.pythonhosted.org/packages/b2/40/e8c3938d34f22e629a7c599482360b1cadebc22b3c5b25bbbdccded52624/opencv_python-5.1.0.95-cp37-abi3-win_amd64.whl", hash = "sha256:ab505983b1c1e21e89b5c43bf59cccc805b8aa7981f4385a17812efa63ceccb9", size = 47965460, upload-time = "2026-11-17T14:37:05.247Z" },
     { url = "https://files.pythonhosted.org/packages/fc/a2/4f404c12cdd3d3486f65dd69572a5336bea8bab96d6e1e475b40d5374bef/opencv_python-5.1.0.95-cp37-abi3-win_arm64.whl", hash = "sha256:1c6714e81ddae43726cfd438eb8ae025585f35852e71e9e474620c2eafed71be", size = 15819422, upload-time = "2026-11-17T14:37:01.093Z" },
+]
+
+[[package]]
+name = "optype"
+version = "0.20.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/b9/d9/c94b0041ad15e64d1fea0797cbdf7915fed9eab79b192eda8000093c703f/optype-0.20.0.tar.gz", hash = "sha256:6b4db663c10a503564f9a6d68e770c3abaf446cbb1c8fe8288bdede36ab35a74", size = 121088, upload-time = "2026-12-14T14:08:31.998Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/94/31/d8e7caee2f25bfa6fc62771fa7928089761de3d471665d605de394afdd95/optype-0.20.0-py3-none-any.whl", hash = "sha256:c940ef7eae29d5fb9c0a17424f460814682ef00c6070fac7f761bc81ae5a6e10", size = 142322, upload-time = "2026-12-14T14:08:30.621Z" },
+]
+
+[package.optional-dependencies]
+numpy = [
+    { name = "numpy" },
+    { name = "numpy-typing-compat" },
 ]
 
 [[package]]
@@ -239,6 +269,27 @@ wheels = [
 ]
 
 [[package]]
+name = "scipy-stubs"
+version = "1.18.1.2"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "optype", extra = ["numpy"] },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ce/2f/f37a7d2d6a3d91ca2f80b1efdce34f9e08d5bbd4b0b61eef9fb037cda4bb/scipy_stubs-1.18.1.2.tar.gz", hash = "sha256:c3868c0166bcde24604230c95861add0625788b37b203fab2faf894b54d0208c", size = 501677, upload-time = "2026-12-22T23:51:24.101Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ce/f6/7f500f1b1fb7ae50537334465f6bc2dd896f85ca9c01ce5d38078eaa45f9/scipy_stubs-1.18.1.2-py3-none-any.whl", hash = "sha256:fd32d79fa085b9c643619ed4a85c308325955b03a15e31505ca1923f8b75cb21", size = 680710, upload-time = "2026-12-22T23:51:22.476Z" },
+]
+
+[[package]]
+name = "typing-extensions"
+version = "4.16.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/f6/cc/6253133b5bb138fc3306cebfbda2c520f545d36b5be2c7255cc528bb45d6/typing_extensions-4.16.0.tar.gz", hash = "sha256:dc983d19a509c94dba722ee6abd33940f7c05a89e243c47e907eb4db6f1a43e5", size = 113555, upload-time = "2026-07-02T08:40:05.92Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl", hash = "sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8", size = 45571, upload-time = "2026-07-02T08:40:04.659Z" },
+]
+
+[[package]]
 name = "yeet"
 version = "0.1.0"
 source = { editable = "." }
@@ -248,6 +299,7 @@ dependencies = [
     { name = "opencv-python" },
     { name = "pillow" },
     { name = "scipy" },
+    { name = "scipy-stubs" },
 ]
 
 [package.dev-dependencies]
@@ -264,6 +316,7 @@ requires-dist = [
     { name = "opencv-python", specifier = ">=5.1.0.95" },
     { name = "pillow", specifier = ">=13.0.0" },
     { name = "scipy", specifier = ">=1.18.1" },
+    { name = "scipy-stubs", specifier = "~=1.18.1" },
 ]
 
 [package.metadata.requires-dev]

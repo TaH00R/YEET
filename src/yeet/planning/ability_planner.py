@@ -1,15 +1,20 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import cos, isfinite, radians, sin
 
 from yeet.physics.ability_prediction import AbilityPredictionConfig
 from yeet.physics.launch_model import LaunchModel
 from yeet.physics.projectile import Projectile
+from yeet.physics.projectile_mass import (
+    ProjectileMassConfig,
+    estimate_projectile_mass,
+)
 from yeet.physics.shot_planner import LaunchPositionModel
 from yeet.physics.support_graph import (
     SupportGraph,
     build_support_graph,
 )
 from yeet.planning.ability_search import (
+    SUPPORTED_ABILITIES,
     AbilitySearchCandidate,
     AbilitySearchConfig,
     AbilitySearchResult,
@@ -227,20 +232,59 @@ def plan_world_abilities(
     max_launches: int = 8,
     config: AbilitySearchConfig | None = None,
     prediction_config: AbilityPredictionConfig | None = None,
+    mass_config: ProjectileMassConfig | None = None,
 ) -> AbilityWorldPlanningResult:
-    ordinary = planner.plan(
-        state,
-        ground_y=ground_y,
-    )
-
     bird = state.loaded_bird
 
     if bird is None:
         raise ValueError("Missing loaded bird")
 
+    observed_radius = (
+        min(
+            bird.bbox.width,
+            bird.bbox.height,
+        )
+        / 2
+    )
+
+    radius = max(
+        planner.config.min_radius,
+        min(
+            planner.config.max_radius,
+            observed_radius,
+        ),
+    )
+
+    effective_mass_config = mass_config or ProjectileMassConfig(
+        reference_mass=planner.config.projectile_mass,
+    )
+
+    projectile_mass = estimate_projectile_mass(
+        bird.species,
+        radius,
+        effective_mass_config,
+    )
+
+    shadow_planner = WorldPlanner(
+        planner.launch_model,
+        planner.position_model,
+        planner.gravity,
+        domain=planner.domain,
+        config=replace(
+            planner.config,
+            projectile_mass=projectile_mass,
+        ),
+    )
+
+    ordinary = shadow_planner.plan(
+        state,
+        ground_y=ground_y,
+    )
+
     activation_allowed = (
         bird.ability_state == AbilityState.READY
         and bird.ability.activation == ActivationMode.TAP
+        and bird.ability.ability in SUPPORTED_ABILITIES
     )
 
     ability = bird.ability.ability if activation_allowed else BirdAbility.NONE

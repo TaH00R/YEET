@@ -85,7 +85,6 @@ def test_empty_time_interval():
     [
         BirdAbility.NONE,
         BirdAbility.UNKNOWN,
-        BirdAbility.SHOCKWAVE,
         BirdAbility.TARGETED_DASH,
         BirdAbility.LOOP,
     ],
@@ -256,3 +255,51 @@ def test_candidates_sorted_by_score():
 def test_invalid_search_configuration(parameter, value):
     with pytest.raises(ValueError):
         AbilitySearchConfig(**{parameter: value})
+
+
+def test_shockwave_shadow_search():
+    result = search(
+        BirdAbility.SHOCKWAVE,
+        pigs=(make_pig(1, 100, 50),),
+        config=AbilitySearchConfig(
+            duration=3.0,
+            area_weight=10000.0,
+        ),
+    )
+
+    assert result.uses_ability
+    assert result.best.area_score > 0
+    assert result.gain > 0
+
+
+def test_resistance_aware_area_search():
+    from yeet.physics.area_damage import AreaDamageConfig
+
+    result = search(
+        BirdAbility.EXPLODE,
+        pigs=(make_pig(1, 100, 50),),
+        config=AbilitySearchConfig(
+            duration=3.0,
+            area_damage_config=AreaDamageConfig(
+                explosion_budget=20000.0,
+            ),
+        ),
+    )
+
+    assert result.uses_ability
+    assert result.best.area_damage is not None
+    assert result.best.area_score > 0
+    assert result.gain > 0
+    assert not result.best.evaluation.eliminated_pigs
+
+
+def test_conflicting_area_scoring_modes_rejected():
+    from yeet.physics.area_damage import AreaDamageConfig
+
+    with pytest.raises(ValueError):
+        AbilitySearchConfig(
+            area_weight=100.0,
+            area_damage_config=AreaDamageConfig(
+                explosion_budget=20000.0,
+            ),
+        )

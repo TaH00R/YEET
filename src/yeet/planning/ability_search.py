@@ -3,9 +3,14 @@ from math import isfinite
 
 from yeet.physics.ability_prediction import (
     AbilityPredictionConfig,
-    predict_ability,
+)
+from yeet.physics.area_damage import (
+    AreaDamageConfig,
+    AreaDamageResult,
+    estimate_area_damage,
 )
 from yeet.physics.projectile import Projectile
+from yeet.physics.special_ability_prediction import predict_extended_ability
 from yeet.physics.support_graph import SupportGraph
 from yeet.planning.ability_evaluation import (
     AbilityEvaluation,
@@ -23,6 +28,7 @@ SUPPORTED_ABILITIES = frozenset(
         BirdAbility.ACCELERATE,
         BirdAbility.SPLIT,
         BirdAbility.EXPLODE,
+        BirdAbility.SHOCKWAVE,
         BirdAbility.EGG_DROP,
         BirdAbility.BOOMERANG,
         BirdAbility.INFLATE,
@@ -41,6 +47,7 @@ class AbilitySearchConfig:
     refinement_rounds: int = 2
     area_weight: float = 0.0
     minimum_gain: float = 1e-6
+    area_damage_config: AreaDamageConfig | None = None
 
     def __post_init__(self):
         if not isfinite(self.duration) or self.duration <= 0:
@@ -54,6 +61,9 @@ class AbilitySearchConfig:
         ):
             if not isfinite(value) or value < 0:
                 raise ValueError("Invalid search parameter")
+
+        if self.area_damage_config is not None and self.area_weight:
+            raise ValueError("Cannot combine area scoring modes")
 
         if self.minimum_activation >= self.duration:
             raise ValueError("Invalid minimum activation")
@@ -77,6 +87,7 @@ class AbilitySearchCandidate:
     evaluation: AbilityEvaluation
     area_score: float
     score: float
+    area_damage: AreaDamageResult | None = None
 
     @property
     def activation_time(self) -> float | None:
@@ -196,7 +207,7 @@ def search_activation(
     def evaluate(
         activation: float | None,
     ) -> AbilitySearchCandidate:
-        prediction = predict_ability(
+        prediction = predict_extended_ability(
             projectile,
             ability,
             activation,
@@ -214,9 +225,37 @@ def search_activation(
             config=evaluation_config,
         )
 
-        return score_evaluation(
-            evaluation,
-            config.area_weight,
+        if config.area_damage_config is None:
+            return score_evaluation(
+                evaluation,
+                config.area_weight,
+            )
+
+        excluded = (
+            evaluation.destroyed_blocks
+            | evaluation.eliminated_pigs
+            | evaluation.fallen_blocks
+            | evaluation.fallen_pigs
+        )
+
+        damage = estimate_area_damage(
+            graph,
+            ability,
+            evaluation.area_influence,
+            config.area_damage_config,
+            excluded=excluded,
+        )
+
+        area_score = (
+            damage.estimated_pig_credit * evaluation_config.pig_reward
+            + damage.estimated_block_credit * evaluation_config.block_reward
+        )
+
+        return AbilitySearchCandidate(
+            evaluation=evaluation,
+            area_score=area_score,
+            score=evaluation.utility + area_score,
+            area_damage=damage,
         )
 
     baseline = evaluate(None)

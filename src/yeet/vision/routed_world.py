@@ -7,6 +7,7 @@ from yeet.world.abilities import (
     AbilityState,
     BirdAbility,
     ability_profile,
+    initial_ability_state,
     resolve_ability,
 )
 from yeet.world.entities import (
@@ -179,6 +180,16 @@ def apply_routed_observations(
         if settled
         else None
     )
+
+    birds = [
+        replace(
+            bird,
+            ability_state=initial_ability_state(bird.ability),
+        )
+        if bird.id == loaded_id
+        else bird
+        for bird in birds
+    ]
 
     birds = tuple(
         replace(

@@ -135,10 +135,18 @@ class AutonomousAgent:
             *map(str, self.args.offset),
         ]
 
+        if self.args.expected_sling_scale is not None:
+            command.extend(
+                [
+                    "--expected-sling-scale",
+                    str(self.args.expected_sling_scale),
+                ]
+            )
+
         if (
             self.args.expected_anchor is not None
             and level_index == 1
-            and shot_index == 1
+            and (shot_index == 1 or self.args.expected_sling_scale is not None)
         ):
             command.extend(
                 [
@@ -572,6 +580,12 @@ def main():
     )
 
     parser.add_argument(
+        "--expected-sling-scale",
+        type=float,
+        default=None,
+    )
+
+    parser.add_argument(
         "--expected-anchor",
         nargs=2,
         type=float,
@@ -591,6 +605,15 @@ def main():
     )
 
     args = parser.parse_args()
+
+    if args.expected_sling_scale is not None and (
+        not 0.6 <= args.expected_sling_scale <= 1.3
+        or args.expected_anchor is None
+        or args.levels != 1
+    ):
+        parser.error(
+            "Explicit camera calibration requires one level and a verified anchor"
+        )
 
     if (
         min(

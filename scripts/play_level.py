@@ -8,7 +8,9 @@ from time import perf_counter, sleep
 
 import cv2
 import numpy as np
+from live_ability_shadow import plan_frame as plan_ability_frame
 from plan_level import save_preview
+from routed_gameplay import recover_world
 from shoot_at import load_models
 
 from yeet.capture.screen import capture_frame
@@ -20,6 +22,7 @@ from yeet.capture.window import (
 from yeet.control.active_perception import ActivePerception
 from yeet.control.camera import CameraController
 from yeet.control.camera_inspection import CameraInspector
+from yeet.control.chuck_activation import execute_chuck_activation
 from yeet.control.coordinates import (
     CoordinateMapper,
     InputCalibration,
@@ -44,6 +47,7 @@ from yeet.control.timed_mouse import TimedMouseController
 from yeet.control.view_calibration import ViewCalibration
 from yeet.planning.adaptive import adaptive_plan
 from yeet.planning.experience import ShotExperience
+from yeet.planning.selected_ability import plan_selected_activation
 from yeet.planning.world_planner import (
     WorldPlanner,
     WorldPlannerConfig,
@@ -57,6 +61,7 @@ from yeet.vision.score import ScoreRecognizer
 from yeet.vision.stability import SceneStabilizer
 from yeet.vision.stars import StarRecognizer
 from yeet.vision.state import GameState, GameStateDetector
+from yeet.world.abilities import initial_ability_state
 from yeet.world.geometry import SlingshotCoordinates
 from yeet.world.state import WorldPhase
 from yeet.world.view_transform import normalize_world
@@ -196,6 +201,9 @@ def analyze(engine, frame, frame_id):
         phase=WorldPhase.PLAYING,
         standard_rules=True,
     )
+
+    if environ.get("YEET_ROUTED_PERCEPTION", "0") == "1":
+        state = recover_world(engine, state, frame)
 
     elapsed = (perf_counter() - start) * 1000
 
@@ -488,6 +496,55 @@ def prepare_calibrated_scene(
         )
 
     raise RuntimeError("Unable to restore calibrated gameplay view")
+
+
+def evaluate_ability_shadow(
+    planner,
+    state,
+    ground_y,
+    ordinary,
+):
+    bird = state.loaded_bird
+
+    if bird is None:
+        return {
+            "status": "missing_loaded_bird",
+            "execution_authorized": False,
+        }
+
+    if bird.ability.ability.value in ("none", "unknown"):
+        return {
+            "status": "no_supported_ability",
+            "ability": bird.ability.ability.value,
+            "execution_authorized": False,
+        }
+
+    loaded = replace(
+        bird,
+        ability_state=initial_ability_state(bird.ability),
+    )
+
+    shadow_state = replace(
+        state,
+        birds=tuple(loaded if item.id == bird.id else item for item in state.birds),
+    )
+
+    result, *_ = plan_ability_frame(
+        planner,
+        shadow_state,
+        ground_y,
+    )
+
+    result["mode"] = "shadow"
+    result["execution_authorized"] = False
+
+    result["ordinary_selected"] = {
+        "distance": ordinary.candidate.pullback_distance,
+        "angle": ordinary.candidate.pullback_angle,
+        "utility": ordinary.utility,
+    }
+
+    return result
 
 
 def main():
@@ -1090,6 +1147,65 @@ def main():
         },
     }
 
+    ability_mode = environ.get(
+        "YEET_ABILITY_MODE",
+        "standard",
+    )
+
+    selected_ability = None
+    activation_intent = None
+
+    if ability_mode == "experimental":
+        print("\n========== EXPERIMENTAL ABILITY PLANNING ==========")
+
+        if not args.record_flight:
+            selected_ability, activation_intent = plan_selected_activation(
+                planner,
+                planning_state,
+                result,
+                best,
+                profile_verified=(environ.get("YEET_STANDARD_ABILITIES", "0") == "1"),
+            )
+
+        report["ability_execution"] = {
+            "status": (
+                "planned" if activation_intent is not None else "ordinary_fallback"
+            ),
+            "activation_time": (
+                activation_intent.activation_time
+                if activation_intent is not None
+                else None
+            ),
+            "ordinary_launch_preserved": True,
+            "activation_input_sent": False,
+            "activation_effect_verified": False,
+        }
+
+        print(json.dumps(report["ability_execution"], indent=2))
+
+    if ability_mode == "shadow":
+        print("\n========== ABILITY SHADOW PLANNING ==========")
+
+        try:
+            ability_shadow = evaluate_ability_shadow(
+                planner,
+                state,
+                ground_y,
+                best,
+            )
+        except (RuntimeError, ValueError, OSError) as error:
+            ability_shadow = {
+                "status": "error",
+                "error": str(error),
+                "execution_authorized": False,
+            }
+
+        report["ability_shadow"] = ability_shadow
+
+        print(json.dumps(ability_shadow, indent=2))
+
+    report["ability_mode"] = ability_mode
+
     report_path = args.output / "report.json"
 
     def save_report():
@@ -1315,6 +1431,34 @@ def main():
         report["release_latency_ms"] = event.duration_ms
         report["release_uncertainty_ms"] = event.uncertainty_ms
         report["launch_ms"] = (perf_counter() - launch_started) * 1000
+
+        report["executed"] = True
+        save_report()
+
+        if selected_ability is not None and activation_intent is not None:
+            activation_report = execute_chuck_activation(
+                window=window,
+                mouse=mouse,
+                detector=session.game.detector,
+                reference=launch_reference,
+                projectile=selected_ability.projectile,
+                anchor=anchor,
+                camera_scale=canonical.scale,
+                intent=activation_intent,
+                release=event,
+                output=args.output / "ability_flight",
+            )
+
+            report["ability_execution"].update(activation_report)
+
+            save_report()
+
+            print(
+                "Ability activation input: "
+                f"{activation_report['activation_input_sent']}"
+            )
+
+            print(f"Ability execution result: {activation_report['reason']}")
 
     report["executed"] = True
     report["record_flight"] = args.record_flight

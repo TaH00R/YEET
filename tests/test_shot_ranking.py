@@ -248,22 +248,23 @@ def test_configurable_evaluation(graph):
     assert result.utility == 1000
 
 
-def test_equal_block_shots_prefer_the_one_guarding_a_pig():
-    blocks = [
-        Block(observation(1, 0, 280, 20, 20), Material.WOOD, ObjectShape.RECTANGLE),
-        Block(observation(2, 180, 280, 20, 20), Material.WOOD, ObjectShape.RECTANGLE),
-    ]
+def test_equal_block_shots_prefer_the_one_opening_a_path():
     graph = build_support_graph(
-        blocks,
-        [Pig(observation(3, 205, 280, 20, 20))],
+        [Block(observation(1, 0, 280, 20, 20), Material.WOOD, ObjectShape.RECTANGLE)],
+        [Pig(observation(2, 205, 280, 20, 20))],
         ground_y=GROUND_Y,
     )
 
-    remote, guarding = (
-        evaluate_shot(graph, candidate(identifier, identifier), GROUND_Y, GRAVITY)
-        for identifier in (1, 2)
+    blocked, opening = (
+        evaluate_shot(
+            graph,
+            replace(candidate(), breach_cost=cost),
+            GROUND_Y,
+            GRAVITY,
+        )
+        for cost in (200.0, 10.0)
     )
 
-    assert remote.reward == guarding.reward == 500
-    assert guarding.utility > remote.utility
-    assert guarding.utility < 1000
+    assert blocked.eliminated_pigs == opening.eliminated_pigs == 0
+    assert opening.reward == blocked.reward > 0
+    assert opening.utility > blocked.utility

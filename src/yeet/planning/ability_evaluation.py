@@ -11,10 +11,10 @@ from yeet.physics.destruction import simulate_destruction
 from yeet.physics.projectile import Projectile
 from yeet.physics.support_graph import SupportGraph
 from yeet.physics.trajectory import Trajectory
+from yeet.planning.breach import breach_bonus
 from yeet.planning.evaluation import (
     DEFAULT_EVALUATION_CONFIG,
     EvaluationConfig,
-    pig_access,
 )
 from yeet.world.entities import Pig
 from yeet.world.geometry import Point, SlingshotCoordinates
@@ -122,6 +122,8 @@ def evaluate_ability(
     duration: float = 5.0,
     config: EvaluationConfig = DEFAULT_EVALUATION_CONFIG,
     full_split_mass: bool = False,
+    breach=None,
+    terrain=(),
 ) -> AbilityEvaluation:
     if not isfinite(projectile_mass) or projectile_mass <= 0:
         raise ValueError("Invalid projectile mass")
@@ -156,7 +158,8 @@ def evaluate_ability(
         Point(coordinates.origin.x, ground_y),
     ).y
 
-    scene = CollisionScene(boxes, radius)
+    obstacles = (*boxes, *terrain)
+    scene = CollisionScene(obstacles, radius)
 
     impacts: list[FlightImpact] = []
     effects: list[AreaEffect] = []
@@ -203,7 +206,7 @@ def evaluate_ability(
                 branch_radius = radius / sqrt(divisor)
 
                 branch_scene = CollisionScene(
-                    boxes,
+                    obstacles,
                     branch_radius,
                 )
 
@@ -271,7 +274,7 @@ def evaluate_ability(
         if target in eliminated or target in destroyed:
             continue
 
-        if target in graph.indestructible:
+        if target < 0 or target in graph.indestructible:
             continue
 
         mass = impact.mass
@@ -342,11 +345,13 @@ def evaluate_ability(
 
     utility = reward - (config.flight_time_penalty * flight_time)
 
-    if reward > 0 and not eliminated and pig_ids:
-        utility += config.pig_access_bonus * max(
-            pig_access(graph, impact.target_id, pig_ids, config.pig_access_range)
-            for impact in impacts
+    if breach is not None and reward > 0 and not eliminated:
+        flights = (
+            [branch.projectile for branch in prediction.branches]
+            if activation_reached and prediction.branches
+            else [prediction.initial]
         )
+        utility += breach_bonus(min(breach.cost(flight) for flight in flights))
 
     if pig_ids and remaining_pigs == 0:
         utility += config.completion_bonus

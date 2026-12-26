@@ -67,6 +67,7 @@ tensorboard/
 *.avi
 *.mkv
 *.webm
+!docs/media/demo.mp4
 
 *.exe
 *.dll

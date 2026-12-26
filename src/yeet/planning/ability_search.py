@@ -208,6 +208,8 @@ def search_activation(
     config: AbilitySearchConfig | None = None,
     prediction_config: AbilityPredictionConfig | None = None,
     evaluation_config: EvaluationConfig = DEFAULT_EVALUATION_CONFIG,
+    breach=None,
+    terrain=(),
 ) -> AbilitySearchResult:
     config = config or AbilitySearchConfig()
 
@@ -231,6 +233,8 @@ def search_activation(
             duration=config.duration,
             config=evaluation_config,
             full_split_mass=config.full_split_mass,
+            breach=breach,
+            terrain=terrain,
         )
 
         if config.area_damage_config is None:

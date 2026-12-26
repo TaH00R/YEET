@@ -3,7 +3,7 @@ from math import ceil, floor, hypot, isfinite
 import cv2
 import numpy as np
 
-from yeet.vision.detectors.species_router import BIRD_KINDS
+from yeet.vision.detectors.species_router import BIRD_KINDS, plumage_mask
 
 
 def near_anchor(entity, sling, radius):
@@ -73,6 +73,40 @@ def refine_blue_bbox(image, bbox):
     return [left, top, right - left, bottom - top]
 
 
+def loaded_blue_plumage(image, sling, reach=0.16, minimum_plumage=0.025):
+    """A blue bird in the pocket, recognised by its feathers alone."""
+    extent = max(sling.bbox.width, sling.bbox.height)
+    left = max(0, round(sling.anchor.x - extent * reach))
+    top = max(0, round(sling.anchor.y - extent * reach))
+    pocket = image[
+        top : max(0, round(sling.anchor.y + extent * reach)),
+        left : max(0, round(sling.anchor.x + extent * reach)),
+    ]
+
+    if not pocket.size:
+        return None
+
+    mask = plumage_mask(pocket)
+
+    if mask.mean() < minimum_plumage:
+        return None
+
+    rows, columns = np.nonzero(mask)
+    side = extent * 0.17
+
+    return {
+        "kind": "blue",
+        "score": 0.35,
+        "bbox": [
+            left + float(np.percentile(columns, (5, 95)).mean()) - side / 2,
+            top + float(np.percentile(rows, (5, 95)).mean()) - side / 2,
+            side,
+            side,
+        ],
+        "perception_source": "plumage",
+    }
+
+
 def recover_loaded_roi(image, sling, entities, predict):
     if sling is None or sling.reused:
         return None
@@ -111,7 +145,14 @@ def recover_loaded_roi(image, sling, entities, predict):
         interpolation=cv2.INTER_CUBIC,
     )
 
-    predictions = predict(roi)["entities"]
+    return detect_loaded_roi(
+        image, sling, predict(roi)["entities"], (x0, y0), radius
+    ) or loaded_blue_plumage(image, sling)
+
+
+def detect_loaded_roi(image, sling, predictions, origin, radius):
+    extent = max(sling.bbox.width, sling.bbox.height)
+    x0, y0 = origin
     candidates = []
 
     for entity in predictions:

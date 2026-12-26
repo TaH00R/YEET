@@ -7,6 +7,7 @@ import pytest
 
 from yeet.control.attempts import AttemptDecision
 from yeet.control.mastery import (
+    fired_shots,
     latency_summary,
     reaches_target,
     same_opening,
@@ -543,3 +544,217 @@ def test_uncertain_launch_is_never_retried(agent, report):
 
     assert not agent.run()
     agent.run_shot.assert_called_once()
+
+
+def scored(pigs, distance, angle, report):
+    return {
+        **report,
+        "pig_count": pigs,
+        "shot": {"distance": distance, "angle": angle},
+    }
+
+
+def test_next_attempt_replays_the_shots_that_eliminated_pigs(agent):
+    agent.args.levels = 1
+    agent.args.max_attempts = 2
+    level = {
+        "index": 1,
+        "status": "running",
+        "attempts": [
+            {
+                "status": "retry",
+                "result": {"state": "defeat", "complete": True},
+                "shots": [
+                    scored(2, 49, 63, {"executed": True}),
+                    scored(1, 63, 23, {"executed": True}),
+                ],
+            }
+        ],
+        "best_score": None,
+        "best_stars": 0,
+        "opening_scene": None,
+        "initial_birds": None,
+    }
+    agent.run_shot.side_effect = [terminal(3, opening=scene())]
+
+    agent.run_attempt(1, 2, level)
+
+    call = agent.run_shot.call_args
+
+    assert call.kwargs["replay"].parameters == (49, 63)
+    assert call.args[3] == ()
+
+
+def test_unattended_campaign_restarts_after_an_unconfirmed_attempt(agent):
+    agent.args.levels = 1
+    agent.unattended = True
+    agent.restart_level = Mock()
+    agent.run_shot.side_effect = [
+        {"worker_error": True, "executed": True, "launch_started": True},
+        terminal(3, opening=scene()),
+    ]
+
+    assert agent.run()
+
+    agent.restart_level.assert_called_once()
+    assert len(agent.history["levels"][0]["attempts"]) == 2
+
+
+def test_unattended_campaign_stops_when_focus_is_lost(agent):
+    agent.unattended = True
+    agent.restart_level = Mock()
+    agent.run_shot.return_value = refused(
+        worker_failure="RuntimeError: Angry Birds window is not focused"
+    )
+
+    assert not agent.run()
+    agent.restart_level.assert_not_called()
+
+
+def test_unattended_campaign_skips_an_exhausted_level(agent):
+    agent.unattended = True
+    agent.args.max_attempts = 1
+    agent.skip_level = Mock(return_value=True)
+    lost = terminal(1, opening=scene(100))
+    lost["outcome_state"] = "defeat"
+    lost["level_result"] = {
+        **lost["level_result"],
+        "state": "defeat",
+        "stars": None,
+        "score": None,
+    }
+    agent.run_shot.side_effect = [
+        lost,
+        terminal(3, opening=scene(400)),
+    ]
+
+    assert agent.run()
+
+    assert [level["status"] for level in agent.history["levels"]] == [
+        "skipped",
+        "mastered",
+    ]
+    agent.navigate.assert_not_called()
+
+
+def test_unattended_recoveries_are_bounded(agent):
+    agent.unattended = True
+    agent.args.max_attempts = 10
+    agent.restart_level = Mock()
+    agent.run_shot.return_value = {"worker_error": True, "launch_started": True}
+
+    assert not agent.run()
+    assert agent.restart_level.call_count == 3
+
+
+def test_only_executed_shots_count_as_fired():
+    fired = {
+        "executed": True,
+        "bird_count": 3,
+        "shot": {"distance": 84.4, "angle": 17.8},
+    }
+
+    assert fired_shots({"shots": [fired, {**fired, "executed": False}]}) == (
+        (84.4, 17.8),
+    )
+
+
+def test_exhausted_level_that_was_won_is_not_reported_as_skipped(agent):
+    agent.args.levels = 1
+    agent.unattended = True
+    agent.args.max_attempts = 1
+    agent.skip_level = Mock(return_value=True)
+    agent.run_shot.side_effect = [terminal(1, opening=scene())]
+
+    assert agent.run()
+    assert agent.history["levels"][0]["status"] == "won"
+    assert agent.history["metrics"]["levels_won"] == 1
+
+
+def test_unconfirmed_attempts_do_not_use_up_the_budget(agent):
+    agent.args.levels = 1
+    agent.args.max_attempts = 1
+    agent.unattended = True
+    agent.restart_level = Mock()
+    unconfirmed = {"worker_error": True, "executed": True, "launch_started": True}
+    agent.run_shot.side_effect = [
+        unconfirmed,
+        unconfirmed,
+        terminal(3, opening=scene()),
+    ]
+
+    assert agent.run()
+    assert agent.restart_level.call_count == 2
+
+
+def structure(count, matching=0):
+    return encode_state(
+        SceneState(
+            level_id="opening",
+            loaded_bird="red",
+            available_birds=0,
+            objects=(
+                SceneObject(SceneObjectKind.PIG, "pig", Point(100, 40), 24, 24),
+                *(
+                    SceneObject(
+                        SceneObjectKind.BLOCK,
+                        "block",
+                        Point(
+                            400 + 60 * index + (0 if index < matching else 1500),
+                            40,
+                        ),
+                        20,
+                        40,
+                    )
+                    for index in range(count)
+                ),
+            ),
+        )
+    )
+
+
+def test_opening_tolerates_blocks_split_differently():
+    assert same_opening(structure(10, 10), structure(10, 6))
+
+
+def test_opening_with_an_unrelated_structure_is_rejected():
+    assert not same_opening(structure(10, 10), structure(10, 1))
+
+
+def test_unconfirmed_shot_does_not_set_the_expected_bird_count(agent):
+    agent.args.levels = 1
+    agent.unattended = True
+    agent.restart_level = Mock()
+    miscounted = {
+        "worker_error": True,
+        "executed": True,
+        "launch_started": True,
+        "bird_count": 1,
+        "opening_scene": scene(),
+    }
+    agent.run_shot.side_effect = [miscounted, terminal(3, opening=scene())]
+
+    assert agent.run()
+
+    assert agent.run_shot.call_args.kwargs["expected_birds"] is None
+    assert (
+        agent.history["levels"][0]["initial_birds"]
+        == (agent.history["levels"][0]["attempts"][1]["shots"][0]["bird_count"])
+    )
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [(None, None), ({"state": "defeat", "complete": True}, 4)],
+)
+def test_resumed_level_keeps_only_a_validated_bird_count(agent, result, expected):
+    agent.history["levels"] = [
+        {
+            "index": 1,
+            "status": "running",
+            "attempts": [{"status": "stop", "result": result, "shots": []}],
+            "initial_birds": 4,
+        }
+    ]
+
+    assert agent.open_level(1)["initial_birds"] == expected

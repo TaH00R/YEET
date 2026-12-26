@@ -12,6 +12,7 @@ class ShotCandidate:
     flight_time: float
     target_id: int | None
     grazing: bool = False
+    breach_cost: float | None = None
 
     def __post_init__(self):
         for value in (

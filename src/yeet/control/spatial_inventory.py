@@ -364,11 +364,74 @@ def suppress_transient_queue_fragments(
     )
 
 
+def first_sighting(sightings):
+    return next(iter(sightings.values()))
+
+
+def merge_split_tracks(tracks, cost):
+    merged = []
+
+    for sightings in tracks:
+        for index, known in enumerate(merged):
+            if (
+                min(len(sightings), len(known)) >= 2
+                and not sightings.keys() & known.keys()
+                and any(
+                    cost(first, second) != inf
+                    for first in sightings.values()
+                    for second in known.values()
+                )
+            ):
+                merged[index] = known | sightings
+                break
+
+        else:
+            merged.append(sightings)
+
+    return merged
+
+
+def split_departed_tracks(tracks, frame_count, absence=5):
+    remaining, departed = [], []
+
+    for sightings in tracks:
+        gone = max(sightings) < frame_count - absence
+        (departed if gone else remaining).append(sightings)
+
+    return remaining, departed
+
+
+def duplicate_sightings(tracks, frames, cost):
+    if len(frames) < 8:
+        return {}
+
+    confirmed = [sightings for sightings in tracks if len(sightings) >= 2]
+    duplicates = {}
+
+    for sightings in tracks:
+        if len(sightings) != 1:
+            continue
+
+        ((index, box),) = sightings.items()
+
+        if any(
+            cost(box, other) != inf
+            for known in confirmed
+            if index in known
+            for other in known.values()
+        ):
+            identifier = id(frames[index])
+            duplicates[identifier] = duplicates.get(identifier, 0) + 1
+
+    return duplicates
+
+
 def resolve_spatial_inventory(
     frames: tuple[InventoryFrame, ...],
     *,
     minimum_track_support: int = 2,
     require_block_consensus: bool = True,
+    allow_departures: bool = False,
 ) -> SpatialInventoryConsensus:
     if minimum_track_support < 2:
         raise ValueError("Invalid track support")
@@ -386,7 +449,7 @@ def resolve_spatial_inventory(
         ),
     )
 
-    tracks: list[tuple[BoundingBox, int]] = []
+    tracks: list[dict[int, BoundingBox]] = []
     observation = None
     anchor = None
     support = context.support
@@ -398,7 +461,7 @@ def resolve_spatial_inventory(
             len(frames),
             support,
             confidence,
-            tuple(count for _, count in tracks),
+            tuple(len(sightings) for sightings in tracks),
             reason,
             anchor,
         )
@@ -463,33 +526,52 @@ def resolve_spatial_inventory(
         selected = normalized
         queue_cost = blues_queue_cost
 
-    for frame in selected:
+    for frame_index, frame in enumerate(selected):
         boxes = sorted(
             frame.queue,
             key=lambda box: box.as_tuple(),
         )
 
         matches = solve_assignment(
-            [[queue_cost(reference, box) for box in boxes] for reference, _ in tracks],
+            [
+                [queue_cost(first_sighting(sightings), box) for box in boxes]
+                for sightings in tracks
+            ],
             column_count=len(boxes),
         )
 
-        for row, _ in matches.pairs:
-            reference, track_support = tracks[row]
-            tracks[row] = reference, track_support + 1
+        for row, column in matches.pairs:
+            tracks[row][frame_index] = boxes[column]
 
-        tracks.extend((boxes[index], 1) for index in matches.unmatched_columns)
+        tracks.extend(
+            {frame_index: boxes[index]} for index in matches.unmatched_columns
+        )
 
-    confirmed = tuple(box for box, support in tracks if support >= 2)
+    tracks = merge_split_tracks(tracks, queue_cost)
+    departed = []
+
+    if allow_departures and len(selected) >= 8:
+        tracks, departed = split_departed_tracks(tracks, len(selected))
+
+    confirmed = tuple(
+        first_sighting(sightings) for sightings in tracks if len(sightings) >= 2
+    )
 
     count = len(confirmed) + 1
 
     if len(frames) < 4 or any(
-        2 <= support < minimum_track_support for _, support in tracks
+        2 <= len(sightings) < minimum_track_support for sightings in tracks
     ):
         return result("insufficient_track_support")
 
-    if count < max(frame.birds for frame in frames):
+    duplicates = duplicate_sightings(tracks, selected, queue_cost)
+
+    for sightings in departed:
+        for index in sightings:
+            identifier = id(selected[index])
+            duplicates[identifier] = duplicates.get(identifier, 0) + 1
+
+    if any(count < frame.birds - duplicates.get(id(frame), 0) for frame in frames):
         return result("unconfirmed_extra_detection")
 
     if any(

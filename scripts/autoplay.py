@@ -4,11 +4,13 @@ import os
 import subprocess
 import sys
 from dataclasses import asdict
+from itertools import count
 from pathlib import Path
 from time import perf_counter
 
 from play_level import create_session
 
+from yeet.control.aim_correction import aim_correction
 from yeet.control.attempts import (
     AttemptDecision,
     first_shot_parameters,
@@ -16,9 +18,11 @@ from yeet.control.attempts import (
 from yeet.control.input_daemon import verify_input_daemon
 from yeet.control.mastery import (
     completed_levels,
-    positive_count,
+    fired_shots,
     reaches_target,
+    recoverable_stop,
     refused_before_launch,
+    remember_initial_birds,
     restore_campaign,
     same_opening,
     summarize_campaign,
@@ -27,6 +31,8 @@ from yeet.control.mastery import (
 )
 from yeet.control.navigation import LevelNavigator
 from yeet.planning.experience import extract_experiences
+from yeet.planning.sequence_memory import plan_sequence
+from yeet.profiles import PROFILES
 from yeet.vision.outcome import OutcomeAction, OutcomeEvaluator
 from yeet.vision.result_completion import ResultCompletionDetector
 from yeet.vision.score import ScoreRecognizer
@@ -34,16 +40,8 @@ from yeet.vision.stars import StarRecognizer
 from yeet.vision.state import GameState
 
 MAX_SHOT_RETRIES = 2
-
-PROFILES = {
-    "full": {
-        "YEET_REFINED_PERCEPTION": "1",
-        "YEET_ROUTED_PERCEPTION": "1",
-        "YEET_STANDARD_ABILITIES": "1",
-        "YEET_ABILITY_MODE": "experimental",
-    },
-    "environment": {},
-}
+MAX_LEVEL_RECOVERIES = 3
+SKIPPED = object()
 
 
 def worker_failure(stderr):
@@ -92,6 +90,7 @@ class AutonomousAgent:
         self.root = args.output
 
         self.target_stars = getattr(args, "target_stars", 3)
+        self.unattended = getattr(args, "unattended", False)
         self.previous_elapsed = 0.0
         self.started = perf_counter()
 
@@ -150,6 +149,8 @@ class AutonomousAgent:
         expected_birds=None,
         opening_guard=None,
         retry=0,
+        replay=None,
+        aim=0.0,
     ):
         output = (
             self.root
@@ -237,6 +238,19 @@ class AutonomousAgent:
 
         if self.args.record_flight:
             command.append("--record-flight")
+
+        if aim:
+            command.extend(["--aim-correction", str(aim)])
+
+        if replay is not None:
+            command.extend(
+                [
+                    "--replay-shot",
+                    *map(str, replay.parameters),
+                    "--replay-pigs",
+                    str(replay.pigs_before),
+                ]
+            )
 
         for distance, angle in excluded:
             command.extend(
@@ -345,15 +359,18 @@ class AutonomousAgent:
             "attempts"
         ]
 
+        sequence = plan_sequence(previous_attempts)
         excluded = first_shot_parameters(previous_attempts)
         experiences = extract_experiences(previous_attempts)
 
         print(f"Learned experiences: {len(experiences)}")
         print(f"Excluded opening shots: {len(excluded)}")
+        print(f"Replayed opening sequence: {len(sequence.prefix)}")
 
         attempt = {
             "index": attempt_index,
             "excluded_opening_shots": excluded,
+            "replayed_prefix": [record.parameters for record in sequence.prefix],
             "shots": [],
             "result": None,
             "status": "running",
@@ -379,15 +396,29 @@ class AutonomousAgent:
             1,
             self.args.max_shots + 1,
         ):
+            replay = sequence.replay(shot_index)
+            opening = shot_index == 1
+
+            shot_exclusions = excluded if opening and not sequence.prefix else ()
+
+            if sequence.prefix and shot_index == len(sequence.prefix) + 1:
+                shot_exclusions = sequence.tried
+
+            shot_exclusions = (*shot_exclusions, *fired_shots(attempt))
+
+            aim = aim_correction(level["attempts"])
+
             for retry in range(MAX_SHOT_RETRIES + 1):
                 report = self.run_shot(
                     level_index,
                     attempt_index,
                     shot_index,
-                    excluded if shot_index == 1 else (),
-                    experiences if shot_index == 1 else (),
+                    shot_exclusions,
+                    experiences if opening and replay is None else (),
                     expected_birds=expected_birds,
-                    opening_guard=guard if shot_index == 1 else None,
+                    opening_guard=guard if opening else None,
+                    **({"replay": replay} if replay is not None else {}),
+                    **({"aim": aim} if aim else {}),
                     **({"retry": retry} if retry else {}),
                 )
 
@@ -413,19 +444,19 @@ class AutonomousAgent:
                         report["recovery_error"] = str(error)
 
                     else:
-                        if report.get("executed") is True:
-                            if level.get("opening_scene") is None:
-                                level["opening_scene"] = scene
-
-                            if level.get("initial_birds") is None and positive_count(
-                                report.get("bird_count")
-                            ):
-                                level["initial_birds"] = report["bird_count"]
+                        if (
+                            report.get("executed") is True
+                            and level.get("opening_scene") is None
+                        ):
+                            level["opening_scene"] = scene
 
             decision, remaining = worker_decision(
                 report,
                 expected_birds,
             )
+
+            if shot_index == 1:
+                remember_initial_birds(level, report, decision)
 
             if decision is AttemptDecision.SHOOT:
                 expected_birds = remaining
@@ -469,6 +500,9 @@ class AutonomousAgent:
             level = levels[level_index - 1]
             level["status"] = "running"
 
+            if not any(attempt.get("result") for attempt in level["attempts"]):
+                level["initial_birds"] = None
+
             print(f"Resuming level {level_index}: {len(level['attempts'])} attempts")
 
         else:
@@ -492,9 +526,10 @@ class AutonomousAgent:
         level = self.open_level(level_index)
 
         first_attempt = len(level["attempts"]) + 1
+        recoveries = 0
         last_attempt = first_attempt + self.args.max_attempts - 1
 
-        for attempt_index in range(first_attempt, last_attempt + 1):
+        for attempt_index in count(first_attempt):
             decision, report = self.run_attempt(
                 level_index,
                 attempt_index,
@@ -541,13 +576,31 @@ class AutonomousAgent:
                 return report
 
             if decision is AttemptDecision.STOP:
-                level["status"] = "unresolved"
+                recoveries += 1
 
-                self.save_history()
+                if (
+                    not self.unattended
+                    or recoveries > MAX_LEVEL_RECOVERIES
+                    or not recoverable_stop(report)
+                ):
+                    level["status"] = "unresolved"
 
-                return None
+                    self.save_history()
+
+                    return None
+
+                last_attempt += 1
+                self.restart_level()
+
+                continue
 
             if attempt_index == last_attempt:
+                if self.unattended and self.skip_level(report):
+                    level["status"] = "won" if level["best_stars"] else "skipped"
+                    self.save_history()
+
+                    return SKIPPED
+
                 level["status"] = "attempt_budget_exhausted"
 
                 self.save_history()
@@ -560,6 +613,34 @@ class AutonomousAgent:
             )
 
         return None
+
+    def navigator(self):
+        _, _, session = create_session(self.args)
+
+        return LevelNavigator(session.game, self.args.templates)
+
+    def restart_level(self):
+        print("Restarting the level after an unconfirmed attempt")
+
+        self.navigator().restart_level()
+
+    def skip_level(self, report):
+        result = report.get("level_result") if report is not None else None
+
+        if not result or result.get("complete") is not True:
+            print("Level cannot be skipped without a results screen")
+
+            return False
+
+        print("Attempt budget exhausted; skipping the level")
+
+        self.navigator().navigate(
+            OutcomeAction.ADVANCE,
+            expected_state=GameState(result["state"]),
+            skip=True,
+        )
+
+        return True
 
     def interrupt(self):
         for level in self.history["levels"]:
@@ -585,7 +666,7 @@ class AutonomousAgent:
 
                 return False
 
-            if level_index < self.args.levels:
+            if report is not SKIPPED and level_index < self.args.levels:
                 self.navigate(
                     report,
                     OutcomeAction.ADVANCE,
@@ -615,6 +696,13 @@ def main():
         "--resume",
         action="store_true",
         help="Continue the campaign in --output from a freshly opened level",
+    )
+
+    parser.add_argument(
+        "--unattended",
+        action="store_true",
+        help="Restart a level after an unconfirmed attempt and skip a level "
+        "whose attempts run out",
     )
 
     parser.add_argument(

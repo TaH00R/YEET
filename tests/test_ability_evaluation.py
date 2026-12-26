@@ -12,10 +12,7 @@ from yeet.planning.ability_evaluation import (
 )
 from yeet.world.abilities import BirdAbility
 from yeet.world.entities import (
-    Block,
     EntityObservation,
-    Material,
-    ObjectShape,
     Pig,
     PigVariant,
 )
@@ -351,41 +348,3 @@ def test_invalid_parameters(parameter, value):
             BirdAbility.NONE,
             **{parameter: value},
         )
-
-
-def test_block_guarding_a_pig_is_preferred_like_an_ordinary_shot():
-    fast = Projectile(Point(0, 0), Point(450, 0), 10.0)
-
-    def utility(pig_x):
-        graph = build_support_graph(
-            [
-                Block(
-                    EntityObservation(
-                        1,
-                        Point(200, 105),
-                        BoundingBox(190, 95, 20, 20),
-                        1.0,
-                    ),
-                    Material.WOOD,
-                    ObjectShape.RECTANGLE,
-                )
-            ],
-            [make_pig(2, pig_x, 180)],
-            ground_y=GROUND,
-        )
-
-        result = evaluate_ability(
-            predict_ability(fast, BirdAbility.ACCELERATE, 0.1),
-            graph,
-            COORDINATES,
-            ground_y=GROUND,
-            projectile_mass=1000.0,
-            duration=3.0,
-        )
-
-        assert result.destroyed_blocks == {1}
-        assert not result.eliminated_pigs
-
-        return result.utility
-
-    assert utility(215) > utility(900)

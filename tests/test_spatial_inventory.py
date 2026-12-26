@@ -291,3 +291,104 @@ def test_cooccurring_nearby_queue_detections_are_not_merged():
     )
 
     assert not result.stable
+
+
+def test_bird_first_seen_as_a_fragment_is_counted_once():
+    fragment = BoundingBox(475, 777, 17, 14)
+    hopping = BoundingBox(469, 777, 23, 21)
+    settled = BoundingBox(469, 784, 22, 22)
+    neighbor = BoundingBox(447, 783, 22, 22)
+
+    result = resolve_spatial_inventory(
+        (
+            frame(neighbor, fragment),
+            frame(neighbor, hopping),
+            *(frame(neighbor, settled),) * 7,
+        ),
+    )
+
+    assert result.stable
+    assert result.observation.birds == 3
+    assert result.queue_support == (9, 9)
+
+
+def test_birds_seen_together_are_never_merged():
+    first = BoundingBox(447, 783, 22, 22)
+    second = BoundingBox(456, 783, 22, 22)
+
+    result = resolve_spatial_inventory((frame(first, second),) * 4)
+
+    assert result.observation is None or result.observation.birds == 3
+
+
+HOPPING = BoundingBox(466, 771, 26, 22)
+HOPPING_FRAGMENT = BoundingBox(470, 783, 14, 16)
+SETTLED = BoundingBox(469, 784, 22, 22)
+
+
+def test_single_double_detection_of_a_hopping_bird_is_ignored():
+    result = resolve_spatial_inventory(
+        (
+            frame(LEFT, SETTLED),
+            frame(LEFT, HOPPING, HOPPING_FRAGMENT),
+            *(frame(LEFT, SETTLED),) * 7,
+        ),
+    )
+
+    assert result.stable
+    assert result.observation.birds == 3
+
+
+def test_single_extra_detection_away_from_known_birds_still_blocks():
+    elsewhere = BoundingBox(300, 784, 22, 22)
+
+    result = resolve_spatial_inventory(
+        (*(frame(LEFT, SETTLED),) * 8, frame(LEFT, SETTLED, elsewhere)),
+    )
+
+    assert not result.stable
+    assert result.reason == "unconfirmed_extra_detection"
+
+
+SPENT = BoundingBox(840, 818, 24, 23)
+
+
+def test_spent_bird_that_disappears_is_not_counted_as_waiting():
+    frames = (
+        *(frame(LEFT, SETTLED, SPENT),) * 4,
+        *(frame(LEFT, SETTLED),) * 5,
+    )
+
+    result = resolve_spatial_inventory(frames, allow_departures=True)
+
+    assert result.stable
+    assert result.observation.birds == 3
+    assert resolve_spatial_inventory(frames).observation.birds == 4
+
+
+def test_bird_missed_briefly_is_still_counted():
+    frames = (
+        *(frame(LEFT, SETTLED),) * 5,
+        *(frame(LEFT),) * 4,
+    )
+
+    result = resolve_spatial_inventory(frames, allow_departures=True)
+
+    assert result.observation.birds == 3
+
+
+def test_spent_bird_seen_only_once_does_not_block_the_count():
+    frames = (frame(LEFT, SPENT), *(frame(LEFT),) * 8)
+
+    result = resolve_spatial_inventory(frames, allow_departures=True)
+
+    assert result.stable
+    assert result.observation.birds == 2
+
+
+def test_late_extra_detection_still_blocks_the_count():
+    frames = (*(frame(LEFT),) * 7, frame(LEFT, SPENT), frame(LEFT))
+
+    result = resolve_spatial_inventory(frames, allow_departures=True)
+
+    assert not result.stable

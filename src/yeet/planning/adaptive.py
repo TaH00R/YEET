@@ -1,10 +1,6 @@
-from math import cos, hypot, radians, sin, sqrt
-
 from yeet.physics.collision import CollisionScene
 from yeet.physics.collision_coordinates import to_collision_box
-from yeet.physics.projectile import Projectile
 from yeet.physics.support_graph import build_support_graph
-from yeet.planning.candidate import ShotCandidate
 from yeet.planning.evaluation import evaluate_shot
 from yeet.planning.experience import best_experiences
 from yeet.planning.exploration import (
@@ -13,9 +9,8 @@ from yeet.planning.exploration import (
     parameter_distance,
     propose_parameters,
 )
-from yeet.planning.path_risk import grazes_obstacle
+from yeet.planning.trajectory_adapter import launch_candidate
 from yeet.planning.trajectory_identity import TrajectoryMemory
-from yeet.world.geometry import Point
 
 
 class AdaptiveShotContext:
@@ -40,7 +35,7 @@ class AdaptiveShotContext:
         )
 
         self.scene = CollisionScene(
-            boxes,
+            (*boxes, *result.terrain),
             result.radius,
         )
 
@@ -54,72 +49,27 @@ class AdaptiveShotContext:
         ):
             return None
 
-        theta = radians(angle)
-
-        pullback = Point(
-            distance * cos(theta),
-            distance * sin(theta),
+        candidate = launch_candidate(
+            candidate_id,
+            distance,
+            angle,
+            self.planner.launch_model,
+            self.planner.position_model,
+            self.planner.gravity,
+            self.scene,
+            self.state.slingshot.anchor.y - self.result.ground_y,
+            self.result.projectile_mass,
+            self.result.breach,
         )
 
-        origin = self.planner.position_model.predict(pullback)
-
-        velocity = self.planner.launch_model.predict(pullback)
-
-        if velocity.x <= 0:
+        if candidate is None or candidate.target_id in self.graph.indestructible:
             return None
-
-        gravity = self.planner.gravity
-
-        ground = self.state.slingshot.anchor.y - self.result.ground_y
-
-        discriminant = velocity.y**2 + 2 * gravity * (origin.y - ground)
-
-        if discriminant <= 0:
-            return None
-
-        duration = (velocity.y + sqrt(discriminant)) / gravity
-
-        if duration <= 0:
-            return None
-
-        projectile = Projectile(
-            origin,
-            velocity,
-            gravity,
-        )
-
-        collision = self.scene.first_collision(
-            projectile,
-            duration,
-        )
-
-        if collision is None:
-            return None
-
-        target_id = int(collision.obstacle.identifier)
-
-        if target_id in self.graph.indestructible:
-            return None
-
-        candidate = ShotCandidate(
-            candidate_id=candidate_id,
-            pullback_distance=distance,
-            pullback_angle=angle,
-            projectile_mass=self.result.projectile_mass,
-            impact_speed=hypot(
-                collision.velocity.x,
-                collision.velocity.y,
-            ),
-            flight_time=collision.time,
-            target_id=target_id,
-            grazing=grazes_obstacle(projectile, self.scene, collision.time),
-        )
 
         return evaluate_shot(
             self.graph,
             candidate,
             self.result.ground_y,
-            gravity,
+            self.planner.gravity,
         )
 
 
@@ -147,10 +97,29 @@ def shot_parameters(evaluation):
     )
 
 
+def exhausted_shots(experiences, saturation=None, patience=2, radius=1.0):
+    def effective(item):
+        distance = item.distance
+
+        return (
+            distance if saturation is None else min(distance, saturation),
+            item.angle,
+        )
+
+    won = [effective(item) for item in experiences if item.stars > 0]
+
+    return tuple(
+        center
+        for center in won
+        if sum(parameter_distance(center, other) <= radius for other in won) >= patience
+    )
+
+
 def select_adaptive(
     evaluations,
     experiences,
     excluded,
+    saturation=None,
 ):
     available = [
         evaluation
@@ -170,7 +139,30 @@ def select_adaptive(
             key=lambda item: item.utility,
         )
 
-    centers = tuple(item for item in best_experiences(experiences) if item.stars > 0)
+    exhausted = exhausted_shots(experiences, saturation)
+
+    def near_exhausted(distance, angle):
+        if saturation is not None:
+            distance = min(distance, saturation)
+
+        return any(
+            parameter_distance((distance, angle), center) <= 1.0 for center in exhausted
+        )
+
+    unexplored = [
+        evaluation
+        for evaluation in available
+        if not near_exhausted(*shot_parameters(evaluation))
+    ]
+
+    if unexplored:
+        available = unexplored
+
+    centers = tuple(
+        item
+        for item in best_experiences(experiences)
+        if item.stars > 0 and not near_exhausted(item.distance, item.angle)
+    )
 
     def novelty(evaluation):
         parameters = shot_parameters(evaluation)
@@ -368,4 +360,5 @@ def adaptive_plan(
         evaluations,
         experiences,
         excluded,
+        saturation,
     )

@@ -7,6 +7,7 @@ from yeet.planning.selected_ability import (
     expected_ability_utility,
     justifies_replacement,
     pig_shots_first,
+    worthwhile_dash,
 )
 
 
@@ -55,3 +56,19 @@ def test_pig_shots_are_searched_before_blocks():
     ordered = pig_shots_first(shots, pigs)
 
     assert [shot.candidate.target_id for shot in ordered] == [1, 2, 7, 8]
+
+
+@pytest.mark.parametrize(
+    ("reward", "utility", "best", "expected"),
+    [
+        (5000, 4940.0, 4942.6, False),
+        (5000, 4940.0, 5440.0, False),
+        (500, 1180.0, 1185.0, False),
+        (500, 1180.0, 1430.0, True),
+        (500, 1180.0, 5400.0, True),
+    ],
+)
+def test_dash_needs_a_real_gain(reward, utility, best, expected):
+    selected = SimpleNamespace(reward=reward, utility=utility)
+
+    assert worthwhile_dash(search(utility, best), selected) is expected

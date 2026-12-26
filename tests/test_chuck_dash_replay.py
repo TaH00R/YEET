@@ -1,9 +1,11 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from yeet.control.ability_effects import verify_dash_effect
+from yeet.control.chuck_activation import launch_observed
 from yeet.physics.ability_prediction import predict_ability
 from yeet.physics.projectile import Projectile
 from yeet.world.abilities import BirdAbility
@@ -44,3 +46,12 @@ def test_ordinary_flight_is_not_a_dash(dash):
 
     assert not verify_dash_effect(samples, dash["activation_interval"])["verified"]
     assert not verify_dash_effect(dash["samples"], None)["verified"]
+
+
+def test_long_flight_is_confirmed_by_its_tracked_activation():
+    unchanged = SimpleNamespace(changed=False)
+
+    assert launch_observed(SimpleNamespace(changed=True), None)
+    assert launch_observed(unchanged, {"activation_input_sent": True})
+    assert not launch_observed(unchanged, {"activation_input_sent": False})
+    assert not launch_observed(None, None)

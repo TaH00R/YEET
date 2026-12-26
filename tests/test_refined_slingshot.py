@@ -147,3 +147,22 @@ def test_refinement_preserves_detection_score(template, coarse):
     refined = RefinedSlingshotDetector(template, coarse).refine(image, detection)
 
     assert refined.score == 0.77
+
+
+@pytest.mark.parametrize("scale", [0.875, 0.915, 0.955])
+def test_scale_is_not_limited_to_whole_pixel_templates(template, coarse, scale):
+    image = np.full((300, 500, 3), BACKGROUND, dtype=np.uint8)
+    matrix = np.array([[scale, 0, 100.3], [0, scale, 120.4]])
+    cv2.warpAffine(
+        template,
+        matrix,
+        (500, 300),
+        dst=image,
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_TRANSPARENT,
+    )
+
+    result = RefinedSlingshotDetector(template, coarse).detect(image)
+
+    assert result.scale == pytest.approx(scale, abs=0.015)
+    assert result.anchor[1] == pytest.approx(120.4 - 13.5 * scale, abs=1)

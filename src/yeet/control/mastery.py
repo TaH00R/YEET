@@ -14,6 +14,10 @@ from yeet.planning.contextual_memory import (
     relative_object,
 )
 
+FINISHED_STATUSES = ("mastered", "completed", "won", "skipped")
+MINIMUM_PIG_SIMILARITY = 0.65
+MINIMUM_BLOCK_SIMILARITY = 0.35
+
 
 def opening_scene(state):
     anchor = state.slingshot.anchor
@@ -54,7 +58,11 @@ def same_opening(first, second):
     pigs = compare_category(a.pigs, b.pigs)
     blocks = compare_category(a.blocks, b.blocks)
 
-    return pigs.complete and pigs.similarity >= 0.65 and blocks.similarity >= 0.65
+    return (
+        pigs.complete
+        and pigs.similarity >= MINIMUM_PIG_SIMILARITY
+        and blocks.similarity >= MINIMUM_BLOCK_SIMILARITY
+    )
 
 
 def validate_opening(scene, guard):
@@ -90,10 +98,25 @@ def refused_before_launch(report):
     )
 
 
-def completed_levels(history):
-    return sum(
-        level["status"] in ("mastered", "completed") for level in history["levels"]
+def fired_shots(attempt):
+    return tuple(
+        (float(shot["shot"]["distance"]), float(shot["shot"]["angle"]))
+        for shot in attempt["shots"]
+        if shot.get("executed") is True and shot.get("shot")
     )
+
+
+def recoverable_stop(report):
+    if report is None:
+        return True
+
+    messages = (report.get("worker_failure"), report.get("recovery_error"))
+
+    return not any("focus" in (message or "") for message in messages)
+
+
+def completed_levels(history):
+    return sum(level["status"] in FINISHED_STATUSES for level in history["levels"])
 
 
 def restore_campaign(history):
@@ -102,7 +125,7 @@ def restore_campaign(history):
 
     levels = history["levels"]
 
-    finished = [level["status"] in ("mastered", "completed") for level in levels]
+    finished = [level["status"] in FINISHED_STATUSES for level in levels]
 
     if False in finished[:-1]:
         raise ValueError("Campaign contains an unfinished earlier level")
@@ -120,6 +143,17 @@ def restore_campaign(history):
 
 def positive_count(value):
     return type(value) is int and value > 0
+
+
+def remember_initial_birds(level, report, decision):
+    """Only a validated opening shot may set the count later attempts expect."""
+    if (
+        level.get("initial_birds") is None
+        and decision is not AttemptDecision.STOP
+        and report.get("executed") is True
+        and positive_count(report.get("bird_count"))
+    ):
+        level["initial_birds"] = report["bird_count"]
 
 
 def worker_decision(report, expected_birds=None):
@@ -213,6 +247,7 @@ def summarize_campaign(history):
         "levels_completed": sum(
             level["status"] in ("mastered", "completed") for level in levels
         ),
+        "levels_won": sum(level.get("best_stars", 0) > 0 for level in levels),
         "attempts": len(attempts),
         "terminal_attempts": len(results),
         "victories": len(victories),

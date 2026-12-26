@@ -366,3 +366,28 @@ def test_three_defeats_still_prefer_strong_shots():
     excluded = tuple((item.distance, item.angle) for item in failed)
 
     assert select_adaptive([distant, strong], failed, excluded) is strong
+
+
+def test_repeated_low_star_wins_move_the_search_elsewhere():
+    won = (
+        experience(distance=64.8, angle=23.9, stars=1),
+        experience(distance=64.8, angle=23.4, stars=2),
+    )
+    excluded = tuple((item.distance, item.angle) for item in won)
+    nearby = evaluation(63.8, 23.4, utility=1800)
+    saturated = evaluation(84.0, 23.4, utility=1800)
+    different = evaluation(63.0, 45.0, utility=1200)
+
+    assert (
+        select_adaptive([nearby, saturated, different], won, excluded, 61.0)
+        is different
+    )
+    assert select_adaptive([nearby], won, excluded, 61.0) is nearby
+
+
+def test_single_low_star_win_still_refines_nearby():
+    won = (experience(distance=60.0, angle=23.9, stars=1),)
+    nearby = evaluation(60.0, 25.0, utility=1200)
+    different = evaluation(60.0, 45.0, utility=1200)
+
+    assert select_adaptive([nearby, different], won, ((60.0, 23.9),)) is nearby

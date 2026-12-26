@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 from math import isfinite
 
-from yeet.physics.collision import CollisionScene
+from yeet.physics.collision import CollisionBox, CollisionScene
 from yeet.physics.collision_coordinates import to_collision_box
 from yeet.physics.collision_planner import CollisionAwareShot
 from yeet.physics.launch_model import LaunchModel
@@ -14,6 +14,7 @@ from yeet.physics.trajectory_search import (
     SearchConfig,
     search_trajectories,
 )
+from yeet.planning.breach import BreachField, propose_breach_launches
 from yeet.planning.candidate import ShotCandidate
 from yeet.planning.evaluation import (
     DEFAULT_EVALUATION_CONFIG,
@@ -27,6 +28,7 @@ from yeet.planning.path_risk import (
 )
 from yeet.planning.ranking import RankingResult, rank_shots
 from yeet.planning.trajectory_adapter import (
+    launch_candidate,
     trajectory_to_candidate,
 )
 from yeet.world.entities import Pig
@@ -71,6 +73,8 @@ def plan_level(
     search_config: SearchConfig = DEFAULT_SEARCH_CONFIG,
     evaluation_config: EvaluationConfig = DEFAULT_EVALUATION_CONFIG,
     breakable: frozenset[int] = frozenset(),
+    breach: BreachField | None = None,
+    terrain: tuple[CollisionBox, ...] = (),
 ) -> PlanningResult:
     if not isfinite(gravity) or gravity <= 0:
         raise ValueError("Invalid gravity")
@@ -94,7 +98,7 @@ def plan_level(
     }
 
     scene = CollisionScene(
-        tuple(boxes.values()),
+        (*boxes.values(), *terrain),
         radius,
     )
 
@@ -131,6 +135,7 @@ def plan_level(
             if obstacle_id != identifier
             and not (isinstance(entity, Pig) and obstacle_id in breakable)
         )
+        obstacles += terrain
 
         result = search_trajectories(
             target=target,
@@ -178,12 +183,46 @@ def plan_level(
                 trajectory=trajectory,
                 scene=without_blocks(scene, penetrated),
                 projectile_mass=projectile_mass,
+                breach=breach,
             )
 
-            if not candidate.has_target:
+            if not candidate.has_target or candidate.target_id < 0:
                 continue
 
             candidates.append(candidate)
+
+    if breach is not None:
+        for distance, angle in propose_breach_launches(
+            breach,
+            launch_model,
+            position_model,
+            gravity,
+            domain,
+        ):
+            key = (round(distance, 10), round(angle, 10))
+
+            if key in seen:
+                continue
+
+            seen.add(key)
+
+            candidate = launch_candidate(
+                len(candidates),
+                distance,
+                angle,
+                launch_model,
+                position_model,
+                gravity,
+                scene,
+                coordinates.origin.y - ground_y,
+                projectile_mass,
+                breach,
+            )
+
+            if candidate is not None and candidate.target_id not in (
+                graph.indestructible
+            ):
+                candidates.append(candidate)
 
     ranking = rank_shots(
         graph=graph,

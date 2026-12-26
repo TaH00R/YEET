@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from math import isfinite
 from types import MappingProxyType
 
+from yeet.physics.collision import CollisionBox
 from yeet.physics.launch_model import LaunchModel
 from yeet.physics.projectile_mass import (
     ProjectileMassConfig,
@@ -9,6 +10,7 @@ from yeet.physics.projectile_mass import (
 )
 from yeet.physics.shot_planner import LaunchPositionModel, ShotDomain
 from yeet.physics.support_graph import build_support_graph
+from yeet.planning.breach import BreachField
 from yeet.planning.path_risk import breakable_blocks
 from yeet.planning.planner import PlanningResult, plan_level
 from yeet.world.abilities import BirdSpecies
@@ -61,6 +63,8 @@ class WorldPlanningResult:
     considered_blocks: tuple[Block, ...]
     rejected_blocks: int
     projectile_mass: float = 10.0
+    breach: BreachField | None = None
+    terrain: tuple[CollisionBox, ...] = ()
 
     @property
     def best(self):
@@ -172,6 +176,7 @@ class WorldPlanner:
         state: WorldState,
         *,
         ground_y: float,
+        terrain: tuple[CollisionBox, ...] = (),
     ) -> WorldPlanningResult:
         if not state.ready_to_plan:
             raise ValueError("World is not ready for planning")
@@ -234,6 +239,15 @@ class WorldPlanner:
             ground_y=ground_y,
         )
 
+        breach = BreachField(
+            graph.entities.values(),
+            coordinates,
+            radius,
+            bird.species,
+            graph.indestructible,
+            terrain=terrain,
+        )
+
         result = plan_level(
             graph=graph,
             coordinates=coordinates,
@@ -245,6 +259,8 @@ class WorldPlanner:
             radius=radius,
             domain=self.domain,
             breakable=breakable_blocks(bird.species, blocks),
+            breach=breach,
+            terrain=terrain,
         )
 
         return WorldPlanningResult(
@@ -254,5 +270,7 @@ class WorldPlanner:
             radius=radius,
             considered_blocks=blocks,
             rejected_blocks=len(state.blocks) - len(blocks),
+            terrain=terrain,
             projectile_mass=projectile_mass,
+            breach=breach,
         )

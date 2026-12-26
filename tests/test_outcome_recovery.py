@@ -13,6 +13,7 @@ from autoplay import worker_failure
 from play_level import (
     capture_matching_scene,
     capture_planned_scene,
+    refresh_settled_scene,
     resolve_interrupted_outcome,
 )
 
@@ -98,3 +99,34 @@ def test_focus_lost_while_waiting_blocks_launch(monkeypatch):
 
     with pytest.raises(RuntimeError, match="lost focus"):
         capture_planned_scene(Mock(), "window", SCENE)
+
+
+def refresh(state, refreshes):
+    game = Mock()
+    game.detect_state.return_value = SimpleNamespace(state=state)
+    prepare = Mock(return_value=("frame", "state"))
+
+    return refresh_settled_scene(game, prepare, refreshes), prepare
+
+
+def test_scene_that_kept_moving_is_observed_again():
+    result, prepare = refresh(GameState.PLAYING, 0)
+
+    assert result == ("frame", "state")
+    prepare.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("state", "refreshes"),
+    [
+        (GameState.PLAYING, play_level.POST_SHOT_REFRESHES),
+        (GameState.VICTORY, 0),
+        (GameState.DEFEAT, 0),
+        (GameState.TRANSITION, 0),
+    ],
+)
+def test_scene_is_not_observed_again_without_reason(state, refreshes):
+    result, prepare = refresh(state, refreshes)
+
+    assert result is None
+    prepare.assert_not_called()

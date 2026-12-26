@@ -14,6 +14,9 @@ from yeet.vision.ui_matching import (
     reference_size,
 )
 
+RESULT_REGION = (0.25, 0.60, 0.75, 0.95)
+SEARCH_REGIONS = {"level_restart": (0.0, 0.0, 0.25, 0.20)}
+
 
 class LevelNavigator:
     def __init__(
@@ -33,7 +36,7 @@ class LevelNavigator:
 
         self.templates = {}
 
-        for name in ("restart", "next_level"):
+        for name in ("restart", "next_level", "level_restart"):
             template = cv2.imread(
                 str(directory / f"{name}.png"),
                 cv2.IMREAD_GRAYSCALE,
@@ -49,10 +52,12 @@ class LevelNavigator:
 
         height, width = frame.shape[:2]
 
-        left = round(width * 0.25)
-        top = round(height * 0.60)
-        right = round(width * 0.75)
-        bottom = round(height * 0.95)
+        x0, y0, x1, y1 = SEARCH_REGIONS.get(name, RESULT_REGION)
+
+        left = round(width * x0)
+        top = round(height * y0)
+        right = round(width * x1)
+        bottom = round(height * y1)
 
         region = frame[top:bottom, left:right]
 
@@ -86,6 +91,7 @@ class LevelNavigator:
         *,
         expected_state: GameState,
         mastered: bool = False,
+        skip: bool = False,
         timeout: float = 15.0,
     ):
         if not isfinite(timeout) or timeout <= 0:
@@ -100,8 +106,10 @@ class LevelNavigator:
         if not expected_state.terminal:
             raise ValueError("Navigation requires a terminal state")
 
-        if action is OutcomeAction.ADVANCE and (
-            not mastered or expected_state is not GameState.VICTORY
+        if (
+            action is OutcomeAction.ADVANCE
+            and not skip
+            and (not mastered or expected_state is not GameState.VICTORY)
         ):
             raise RuntimeError("Cannot advance an unmastered level")
 
@@ -120,6 +128,41 @@ class LevelNavigator:
 
         print(f"Navigation: {name} | Confidence: {confidence:.4f} | Position: {point}")
 
+        return self.press(point, timeout)
+
+    def restart_level(self, timeout: float = 15.0):
+        if not isfinite(timeout) or timeout <= 0:
+            raise ValueError("Invalid navigation timeout")
+
+        deadline = monotonic() + timeout
+
+        while True:
+            frame = self.game.capture()
+            state = self.game.detector.detect(frame).state
+
+            if state is GameState.PAUSED:
+                self.game.ensure_playing()
+            elif state is GameState.PLAYING:
+                name = "level_restart"
+                break
+            elif state is GameState.DEFEAT or (
+                state is GameState.VICTORY and self.completion.detected(frame)
+            ):
+                name = "restart"
+                break
+
+            if monotonic() >= deadline:
+                raise TimeoutError("Level cannot be restarted")
+
+            sleep(0.5)
+
+        point, confidence = self.locate(frame, name)
+
+        print(f"Level restart: {name} | Confidence: {confidence:.4f}")
+
+        return self.press(point, timeout)
+
+    def press(self, point, timeout):
         self.game.mouse.click(point)
 
         sleep(0.5)

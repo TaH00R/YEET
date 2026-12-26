@@ -1,6 +1,7 @@
 import argparse
 import json
 from dataclasses import asdict, replace
+from functools import partial
 from math import cos, hypot, isfinite, radians, sin
 from os import environ
 from pathlib import Path
@@ -20,9 +21,13 @@ from yeet.capture.window import (
     is_game_focused,
 )
 from yeet.control.active_perception import ActivePerception
+from yeet.control.aim_correction import TurnedLaunchModel, aim_errors, trail_points
 from yeet.control.camera import CameraController
 from yeet.control.camera_inspection import CameraInspector
-from yeet.control.chuck_activation import execute_chuck_activation
+from yeet.control.chuck_activation import (
+    execute_chuck_activation,
+    launch_observed,
+)
 from yeet.control.coordinates import (
     CoordinateMapper,
     InputCalibration,
@@ -50,7 +55,8 @@ from yeet.physics.input_quantization import (
     DeliveredLaunchModel,
     DeliveredPositionModel,
 )
-from yeet.planning.adaptive import adaptive_plan
+from yeet.planning.ability_planner import candidate_projectile
+from yeet.planning.adaptive import adaptive_plan, evaluate_parameters
 from yeet.planning.evaluation import DEFAULT_EVALUATION_CONFIG
 from yeet.planning.experience import ShotExperience
 from yeet.planning.selected_ability import select_ability_strategy
@@ -58,6 +64,7 @@ from yeet.planning.world_planner import (
     WorldPlanner,
     WorldPlannerConfig,
 )
+from yeet.vision.hills import hill_boxes, hill_mask
 from yeet.vision.inspection_perception import InspectionPigPerception
 from yeet.vision.outcome import OutcomeEvaluator
 from yeet.vision.production import create_production_perception
@@ -76,6 +83,9 @@ from yeet.world.abilities import initial_ability_state
 from yeet.world.geometry import SlingshotCoordinates
 from yeet.world.state import WorldPhase
 from yeet.world.view_transform import normalize_world
+
+POST_SHOT_OBSERVATIONS = 16
+POST_SHOT_REFRESHES = 2
 
 
 def save_image(path, image):
@@ -164,6 +174,18 @@ def capture_matching_scene(game, reference, attempts=24, interval=0.5):
         return frame
 
     return None
+
+
+def refresh_settled_scene(game, prepare, refreshes):
+    if refreshes >= POST_SHOT_REFRESHES:
+        return None
+
+    if game.detect_state().state is not GameState.PLAYING:
+        return None
+
+    print("Scene kept moving after the shot; observing it again")
+
+    return prepare()
 
 
 def capture_planned_scene(game, window, reference):
@@ -374,7 +396,7 @@ def prepare_calibrated_scene(
 
         prepared = session.prepare_scene(
             timeout=timeout,
-            zoom_out=previous_view is None,
+            zoom_out=previous_view is None or auto_scale,
         )
 
         frame = prepared.frame
@@ -754,6 +776,23 @@ def main():
     )
 
     parser.add_argument(
+        "--aim-correction",
+        type=float,
+        default=0.0,
+    )
+
+    parser.add_argument(
+        "--replay-shot",
+        nargs=2,
+        type=float,
+    )
+
+    parser.add_argument(
+        "--replay-pigs",
+        type=int,
+    )
+
+    parser.add_argument(
         "--experience",
         type=Path,
     )
@@ -976,6 +1015,8 @@ def main():
     launch_model = DeliveredLaunchModel(launch_model, delivery)
     position_model = DeliveredPositionModel(position_model, delivery)
 
+    nominal_launch_model = launch_model
+    launch_model = TurnedLaunchModel(launch_model, args.aim_correction)
     planner.launch_model = launch_model
     planner.position_model = position_model
 
@@ -1003,9 +1044,19 @@ def main():
 
     start = perf_counter()
 
+    loaded = planning_state.loaded_bird.bbox
+
+    terrain = hill_boxes(
+        hill_mask(frame),
+        state.slingshot,
+        canonical.scale,
+        min(loaded.width, loaded.height) / 2,
+    )
+
     result = planner.plan(
         planning_state,
         ground_y=canonical.ground_y,
+        terrain=terrain,
     )
 
     planning_ms = (perf_counter() - start) * 1000
@@ -1013,6 +1064,7 @@ def main():
     print("\n========== STRATEGIC PLANNING ==========")
     print(f"Considered blocks: {len(result.considered_blocks)}")
     print(f"Rejected blocks: {result.rejected_blocks}")
+    print(f"Terrain obstacles: {len(result.terrain)}")
     print(f"Searched targets: {result.planning.searched_targets}")
     print(f"Trajectories: {result.planning.evaluated_trajectories}")
     print(f"Candidates: {result.planning.generated_candidates}")
@@ -1030,7 +1082,30 @@ def main():
             for item in json.loads(args.experience.read_text(encoding="utf-8"))
         )
 
-    if experiences:
+    replayed = None
+
+    if args.replay_shot is not None and args.replay_pigs in (None, len(state.pigs)):
+        replayed = evaluate_parameters(
+            planning_state,
+            result,
+            planner,
+            args.replay_shot,
+            1
+            + max(
+                (
+                    item.candidate.candidate_id
+                    for item in result.planning.ranking.evaluations
+                ),
+                default=-1,
+            ),
+        )
+
+    if replayed is not None:
+        best = replayed
+
+        print("Strategy: replay")
+
+    elif experiences:
         best = adaptive_plan(
             planning_state,
             result,
@@ -1061,6 +1136,15 @@ def main():
 
             if not duplicate:
                 productive.append(evaluation)
+
+        if not productive and args.opening_guard is None:
+            productive = [
+                evaluation
+                for evaluation in result.planning.ranking.evaluations
+                if evaluation.reward > 0
+            ]
+
+            print("Every productive shot was already fired; allowing a repeat")
 
         print(f"Available strategies: {len(productive)}")
 
@@ -1186,13 +1270,15 @@ def main():
             best,
             profile_verified=(environ.get("YEET_STANDARD_ABILITIES", "0") == "1"),
             allow_alternative=(
-                args.shot_rank == 0
+                replayed is None
+                and args.shot_rank == 0
                 and dynamic_mode != "select"
                 and (
                     not experiences
                     or best.reward < DEFAULT_EVALUATION_CONFIG.pig_reward
                 )
             ),
+            excluded=args.exclude_shot,
         )
 
     if isinstance(dynamic_report, dict):
@@ -1272,6 +1358,8 @@ def main():
         "launch_started": False,
         "adaptive": bool(experiences),
         "experience_count": len(experiences),
+        "replayed": replayed is not None,
+        "aim_correction": args.aim_correction,
         "level_result": None,
         "dynamic_ranking": dynamic_report,
         "shot": {
@@ -1669,6 +1757,21 @@ def main():
         after,
     )
 
+    press = (report.get("ability_execution") or {}).get("activation_press_interval")
+
+    report["aim_errors"] = aim_errors(
+        trail_points(frame, after),
+        anchor,
+        report["slingshot_scale"],
+        candidate_projectile(
+            best.candidate,
+            nominal_launch_model,
+            position_model,
+            planner.gravity,
+        ),
+        until=press[0] if press else None,
+    )
+
     detection = session.game.detector.detect(after)
 
     report["post_shot_state"] = detection.state.value
@@ -1702,7 +1805,8 @@ def main():
                 try:
                     print("Restoring calibrated camera")
 
-                    recovered, updated = prepare_calibrated_scene(
+                    prepare_post_shot = partial(
+                        prepare_calibrated_scene,
                         session,
                         engine_factory,
                         calibration,
@@ -1712,6 +1816,8 @@ def main():
                         auto_scale=args.expected_sling_scale is None,
                         active_perception=active_perception,
                     )
+
+                    recovered, updated = prepare_post_shot()
 
                     save_image(
                         args.output / "recovered.png",
@@ -1742,16 +1848,30 @@ def main():
                     observation_frame = None
                     observation_state = None
                     scene_consistent = True
+                    refreshes = 0
 
-                    for observation_index in range(9):
+                    for observation_index in range(POST_SHOT_OBSERVATIONS):
                         observation_frame = capture_matching_scene(
                             session.game,
                             recovered.frame,
                         )
 
                         if observation_frame is None:
-                            scene_consistent = False
-                            break
+                            refreshed_scene = refresh_settled_scene(
+                                session.game,
+                                prepare_post_shot,
+                                refreshes,
+                            )
+
+                            if refreshed_scene is None:
+                                scene_consistent = False
+                                break
+
+                            recovered, updated = refreshed_scene
+                            refreshes += 1
+                            samples = []
+                            agreement = resolve_spatial_inventory(())
+                            continue
 
                         observation_state = analyze(
                             perception_engine,
@@ -1768,6 +1888,7 @@ def main():
                         agreement = resolve_spatial_inventory(
                             tuple(samples),
                             require_block_consensus=False,
+                            allow_departures=True,
                         )
 
                         fused = agreement.observation
@@ -1787,6 +1908,7 @@ def main():
 
                         sleep(0.08)
 
+                    report["post_shot_refreshes"] = refreshes
                     report["post_shot_inventory_frames"] = [
                         asdict(sample) for sample in samples
                     ]
@@ -1881,8 +2003,10 @@ def main():
                     launch_supported = (
                         inventory is not None
                         and inventory.birds == initial_bird_count - 1
-                        and launch_evidence is not None
-                        and launch_evidence.changed
+                        and launch_observed(
+                            launch_evidence,
+                            report.get("ability_execution"),
+                        )
                     )
 
                     report["post_shot_consensus"] = {

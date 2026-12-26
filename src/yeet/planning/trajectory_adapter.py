@@ -1,9 +1,11 @@
-from math import hypot
+from math import cos, hypot, radians, sin, sqrt
 
 from yeet.physics.collision import CollisionScene
 from yeet.physics.collision_planner import CollisionAwareShot
+from yeet.physics.projectile import Projectile
 from yeet.planning.candidate import ShotCandidate
 from yeet.planning.path_risk import grazes_obstacle
+from yeet.world.geometry import Point
 
 
 def trajectory_to_candidate(
@@ -11,6 +13,7 @@ def trajectory_to_candidate(
     trajectory: CollisionAwareShot,
     scene: CollisionScene,
     projectile_mass: float,
+    breach=None,
 ) -> ShotCandidate:
     plan = trajectory.plan
 
@@ -52,4 +55,51 @@ def trajectory_to_candidate(
             collision is not None
             and grazes_obstacle(plan.projectile, scene, flight_time)
         ),
+        breach_cost=breach.cost(plan.projectile) if breach is not None else None,
+    )
+
+
+def launch_candidate(
+    candidate_id,
+    distance,
+    angle,
+    launch_model,
+    position_model,
+    gravity,
+    scene,
+    ground,
+    projectile_mass,
+    breach=None,
+) -> ShotCandidate | None:
+    theta = radians(angle)
+    pullback = Point(distance * cos(theta), distance * sin(theta))
+
+    origin = position_model.predict(pullback)
+    velocity = launch_model.predict(pullback)
+    discriminant = velocity.y**2 + 2 * gravity * (origin.y - ground)
+
+    if velocity.x <= 0 or discriminant <= 0:
+        return None
+
+    duration = (velocity.y + sqrt(discriminant)) / gravity
+
+    if duration <= 0:
+        return None
+
+    projectile = Projectile(origin, velocity, gravity)
+    collision = scene.first_collision(projectile, duration)
+
+    if collision is None or int(collision.obstacle.identifier) < 0:
+        return None
+
+    return ShotCandidate(
+        candidate_id=candidate_id,
+        pullback_distance=distance,
+        pullback_angle=angle,
+        projectile_mass=projectile_mass,
+        impact_speed=collision.speed,
+        flight_time=collision.time,
+        target_id=int(collision.obstacle.identifier),
+        grazing=grazes_obstacle(projectile, scene, collision.time),
+        breach_cost=breach.cost(projectile) if breach is not None else None,
     )

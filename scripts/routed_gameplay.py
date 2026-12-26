@@ -10,6 +10,7 @@ from evaluate_hybrid_proposals import evaluate_frame
 from live_routed_shadow import infer, receive
 
 from yeet.vision.detectors.species_router import (
+    discard_colourless_blues,
     recover_damaged_pigs,
     route_species,
 )
@@ -17,6 +18,7 @@ from yeet.vision.loaded_roi import recover_loaded_roi
 from yeet.vision.routed_recovery import discard_loaded_fragment, select_recovery
 from yeet.vision.routed_world import apply_routed_observations
 from yeet.vision.shift_consensus import predict_consensus
+from yeet.vision.turned_pigs import find_turned_pigs
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -133,7 +135,7 @@ def recover_world(engine, state, image):
         ]
 
         entities = route_species(
-            visible,
+            discard_colourless_blues(image, visible, sling),
             hybrid["hybrid"],
         )
 
@@ -142,6 +144,12 @@ def recover_world(engine, state, image):
             learned["entities"],
             entities,
         )
+
+        if not state.pigs and all(entity["kind"] != "pig" for entity in entities):
+            turned = find_turned_pigs(get_worker().predict, image, sling.bbox)
+            entities = [*entities, *turned]
+
+            print(f"Turned pig recovery: {len(turned)}")
 
         baseline = discard_loaded_fragment(state, entities)
 

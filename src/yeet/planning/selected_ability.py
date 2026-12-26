@@ -18,6 +18,7 @@ from yeet.planning.ability_search import (
 )
 from yeet.planning.adaptive import AdaptiveShotContext
 from yeet.planning.evaluation import DEFAULT_EVALUATION_CONFIG
+from yeet.planning.exploration import already_attempted
 from yeet.planning.split_search import propose_split_launches
 from yeet.world.abilities import (
     BirdAbility,
@@ -27,6 +28,8 @@ from yeet.world.abilities import (
 
 EARLIEST_CONFIRMED_ACTIVATION = 0.35
 LATEST_RELIABLE_SPLIT = 1.5
+DASH_COLLISION_MARGIN = 0.25
+MINIMUM_DASH_GAIN = 100.0
 
 
 def plan_selected_activation(
@@ -80,13 +83,18 @@ def plan_selected_activation(
         ground_y=ordinary.ground_y,
         projectile_mass=candidate.projectile_mass,
         radius=ordinary.radius,
-        config=AbilitySearchConfig(minimum_activation=EARLIEST_CONFIRMED_ACTIVATION),
+        breach=ordinary.breach,
+        terrain=ordinary.terrain,
+        config=AbilitySearchConfig(
+            minimum_activation=EARLIEST_CONFIRMED_ACTIVATION,
+            collision_margin=DASH_COLLISION_MARGIN,
+        ),
     )
 
     if (
         not search.uses_ability
         or search.baseline.evaluation.reward <= 0
-        or displaced_gain(search, selected.utility) <= 0
+        or not worthwhile_dash(search, selected)
     ):
         return None, None
 
@@ -111,6 +119,13 @@ def plan_selected_activation(
 
 def displaced_gain(search, ordinary_utility):
     return min(search.gain, search.best.score - ordinary_utility)
+
+
+def worthwhile_dash(search, selected, minimum_gain=MINIMUM_DASH_GAIN):
+    """A dash changes the whole path, so a shorter flight alone is no reason."""
+    return displaced_gain(
+        search, selected.utility
+    ) >= minimum_gain and justifies_replacement(search, selected)
 
 
 def pig_shots_first(evaluations, pigs):
@@ -191,6 +206,7 @@ def select_ability_strategy(
     *,
     profile_verified=False,
     allow_alternative=True,
+    excluded=(),
 ):
     bird = state.loaded_bird
 
@@ -293,7 +309,16 @@ def select_ability_strategy(
             candidate.projectile_mass,
         )
 
-        if key in seen:
+        if key in seen or (
+            evaluation is not selected
+            and already_attempted(
+                candidate.pullback_distance,
+                candidate.pullback_angle,
+                excluded,
+                distance_tolerance=1.0,
+                angle_tolerance=1.0,
+            )
+        ):
             continue
 
         if len(seen) >= 24:
@@ -316,6 +341,8 @@ def select_ability_strategy(
             ground_y=ordinary.ground_y,
             projectile_mass=candidate.projectile_mass,
             radius=ordinary.radius,
+            breach=ordinary.breach,
+            terrain=ordinary.terrain,
             config=config,
         )
 

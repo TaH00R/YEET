@@ -22,7 +22,7 @@ def supported_inventory_bird(bird, sling):
             BirdStatus.SPENT,
         )
         and abs(dx) <= 4.0
-        and 0.15 <= dy <= 1.8
+        and 0.15 <= dy <= 3.0
     )
 
 

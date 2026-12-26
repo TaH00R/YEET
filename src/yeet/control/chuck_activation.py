@@ -375,3 +375,13 @@ def execute_chuck_activation(
         "recorded_frames": len(manifest),
         "post_activation_frames": sum(row["stage"] == "post" for row in manifest),
     }
+
+
+def launch_observed(launch_evidence, ability_execution):
+    if launch_evidence is not None and launch_evidence.changed:
+        return True
+
+    return (
+        ability_execution is not None
+        and ability_execution.get("activation_input_sent") is True
+    )

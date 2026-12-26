@@ -1,2 +1,3 @@
-def main() -> None:
-    print("Hello from yeet!")
+from yeet.cli import main
+
+__all__ = ["main"]

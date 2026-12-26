@@ -35,9 +35,8 @@ def overlaps(first, second):
     ax, ay, aw, ah = first
     bx, by, bw, bh = second
 
-    intersection = (
-        max(0, min(ax + aw, bx + bw) - max(ax, bx))
-        * max(0, min(ay + ah, by + bh) - max(ay, by))
+    intersection = max(0, min(ax + aw, bx + bw) - max(ax, bx)) * max(
+        0, min(ay + ah, by + bh) - max(ay, by)
     )
 
     smaller = min(aw * ah, bw * bh)
@@ -76,9 +75,7 @@ class PigFaceRecovery:
         candidates = []
 
         for index in range(1, count):
-            x, y, w, h, area = (
-                int(value) for value in stats[index]
-            )
+            x, y, w, h, area = (int(value) for value in stats[index])
 
             if area < config.min_area:
                 continue
@@ -100,14 +97,9 @@ class PigFaceRecovery:
 
             candidates.append(((x, y, w, h), area))
 
-        candidates.sort(
-            key=lambda item: (-item[1], item[0])
-        )
+        candidates.sort(key=lambda item: (-item[1], item[0]))
 
-        return tuple(
-            bbox
-            for bbox, _ in candidates[:config.max_candidates]
-        )
+        return tuple(bbox for bbox, _ in candidates[: config.max_candidates])
 
     def recover(self, image, existing=()):
         config = self.config
@@ -118,10 +110,7 @@ class PigFaceRecovery:
         existing = tuple(existing)
 
         for bbox in candidates:
-            if any(
-                overlaps(bbox, previous)
-                for previous in existing
-            ):
+            if any(overlaps(bbox, previous) for previous in existing):
                 continue
 
             result = self.classifier.classify(
@@ -143,10 +132,7 @@ class PigFaceRecovery:
             if result.margin < config.min_margin:
                 continue
 
-            if any(
-                overlaps(best.bbox, previous)
-                for previous in existing
-            ):
+            if any(overlaps(best.bbox, previous) for previous in existing):
                 continue
 
             accepted.append(
@@ -165,10 +151,7 @@ class PigFaceRecovery:
             accepted,
             key=lambda item: (-item.score, -item.margin),
         ):
-            if any(
-                overlaps(detection.bbox, previous.bbox)
-                for previous in retained
-            ):
+            if any(overlaps(detection.bbox, previous.bbox) for previous in retained):
                 continue
 
             retained.append(detection)

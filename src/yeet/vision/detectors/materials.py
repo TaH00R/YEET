@@ -38,6 +38,20 @@ class MaterialDetectorConfig:
         )
     )
 
+    sky_contrast: int = 22
+    sky_coverage: float = 0.25
+    minimum_sky_pixels: int = 64
+
+    def __post_init__(self):
+        if type(self.sky_contrast) is not int or not 0 <= self.sky_contrast <= 255:
+            raise ValueError("Invalid sky contrast")
+
+        if not 0 < self.sky_coverage <= 1:
+            raise ValueError("Invalid sky coverage")
+
+        if type(self.minimum_sky_pixels) is not int or self.minimum_sky_pixels <= 0:
+            raise ValueError("Invalid sky sample size")
+
 
 @dataclass(frozen=True, slots=True)
 class MaterialSegmentation:
@@ -100,6 +114,33 @@ class MaterialSegmentation:
         return candidates[0]
 
 
+def suppress_sky(mask, hsv, config):
+    hue, saturation, value = cv2.split(hsv)
+
+    sky = (
+        (hue >= config.ice.hue_min)
+        & (hue <= config.ice.hue_max)
+        & (value >= config.ice.value_min)
+    )
+
+    result = mask.copy()
+    minimum = max(
+        config.minimum_sky_pixels,
+        hsv.shape[1] * config.sky_coverage,
+    )
+
+    for row in np.flatnonzero(mask.any(axis=1)):
+        selected = sky[row]
+
+        if np.count_nonzero(selected) < minimum:
+            continue
+
+        background = np.median(saturation[row][selected])
+        result[row][saturation[row] < background + config.sky_contrast] = 0
+
+    return result
+
+
 class MaterialDetector:
     def __init__(
         self,
@@ -126,8 +167,12 @@ class MaterialDetector:
                 hsv,
                 self.config.stone,
             ),
-            ice=threshold_hsv(
+            ice=suppress_sky(
+                threshold_hsv(
+                    hsv,
+                    self.config.ice,
+                ),
                 hsv,
-                self.config.ice,
+                self.config,
             ),
         )

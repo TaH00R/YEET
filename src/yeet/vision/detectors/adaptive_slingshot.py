@@ -42,6 +42,8 @@ class AdaptiveSlingshotConfig:
     anchor_y: float = -0.15
     global_fallback: bool = True
     candidates_per_scale: int = 3
+    fork_occlusion_coverage: float = 0.87
+    stem_support_coverage: float = 0.80
 
     def __post_init__(self) -> None:
         if not self.scales or any(
@@ -52,6 +54,8 @@ class AdaptiveSlingshotConfig:
         for threshold in (
             self.silhouette_threshold,
             self.masked_threshold,
+            self.fork_occlusion_coverage,
+            self.stem_support_coverage,
         ):
             if not 0 < threshold <= 1:
                 raise ValueError("Invalid threshold")
@@ -197,6 +201,68 @@ def select_candidate(
         break
 
     return best
+
+
+def silhouette_coverage(binary, template, x, y):
+    height, width = template.binary.shape
+    region = binary[y : y + height, x : x + width]
+
+    if x < 0 or y < 0 or region.shape != template.binary.shape:
+        return None
+
+    middle = height // 2
+    covered = region * template.binary
+    coverage = []
+
+    for rows in (slice(None, middle), slice(middle, None)):
+        area = float(template.binary[rows].sum())
+
+        if area <= 0:
+            return None
+
+        coverage.append(float(covered[rows].sum()) / area)
+
+    return tuple(coverage)
+
+
+def resolve_occluded_scale(
+    best,
+    candidates,
+    binary,
+    templates,
+    offset,
+    config,
+):
+    lookup = {template.scale: template for template in templates}
+    selected = best
+
+    for candidate in candidates:
+        if (
+            candidate.scale <= selected.scale
+            or best.score - candidate.score > config.ambiguity_margin
+            or not same_location(best, candidate)
+        ):
+            continue
+
+        coverage = silhouette_coverage(
+            binary,
+            lookup[candidate.scale],
+            candidate.bbox[0] - offset[0],
+            candidate.bbox[1] - offset[1],
+        )
+
+        if coverage is None:
+            continue
+
+        fork, stem = coverage
+
+        if (
+            fork < config.fork_occlusion_coverage
+            and stem >= config.stem_support_coverage
+        ):
+            selected = candidate
+
+    return selected
 
 
 class AdaptiveSlingshotDetector:
@@ -403,7 +469,14 @@ class AdaptiveSlingshotDetector:
         )
 
         if best is not None:
-            return best
+            return resolve_occluded_scale(
+                best,
+                candidates,
+                binary,
+                valid_templates,
+                (x0, y0),
+                self.config,
+            )
 
         gray = cv2.cvtColor(
             region,

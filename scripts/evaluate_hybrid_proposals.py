@@ -10,6 +10,7 @@ from yeet.vision.detectors.entity_verification import (
     EntityCandidate,
     bbox_iou,
 )
+from yeet.vision.detectors.species_router import buried_entities
 from yeet.vision.production import create_production_perception
 
 
@@ -209,6 +210,7 @@ def evaluate_frame(engine, image, record):
         "rejected": dict(rejected),
         "classical": [serialize_entity(entity) for entity in baseline],
         "hybrid": [serialize_entity(entity) for entity in hybrid],
+        "buried": buried_entities(record["entities"], terrain),
     }
 
 

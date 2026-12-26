@@ -38,7 +38,7 @@ class ContextualVerificationConfig:
     pig_min_margin: float = 0.025
     pig_support_iou: float = 0.20
     terrain_overlap_threshold: float = 0.65
-    min_pig_extent_ratio: float = 0.16
+    min_pig_extent_ratio: float = 0.22
     queue_context_max_extent_ratio: float = 0.26
 
     def __post_init__(self):

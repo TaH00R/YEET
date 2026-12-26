@@ -48,6 +48,9 @@ from yeet.vision.detectors.optimized_appearance import (
     ShortlistConfig,
 )
 from yeet.vision.detectors.pigs import PigDetector
+from yeet.vision.detectors.refined_slingshot import (
+    RefinedSlingshotDetector,
+)
 from yeet.vision.detectors.sprite_pigs import (
     SpritePigConfig,
     SpritePigDetector,
@@ -170,7 +173,7 @@ def create_production_perception(
     )
 
     return PerceptionEngine(
-        slingshot_detector=locator,
+        slingshot_detector=RefinedSlingshotDetector(template, locator),
         bird_detector=universal,
         pig_detector=legacy_pigs,
         block_pipeline=pipeline,

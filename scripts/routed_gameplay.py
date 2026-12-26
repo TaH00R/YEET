@@ -9,8 +9,14 @@ import cv2
 from evaluate_hybrid_proposals import evaluate_frame
 from live_routed_shadow import infer, receive
 
-from yeet.vision.detectors.species_router import route_species
+from yeet.vision.detectors.species_router import (
+    recover_damaged_pigs,
+    route_species,
+)
+from yeet.vision.loaded_roi import recover_loaded_roi
+from yeet.vision.routed_recovery import discard_loaded_fragment, select_recovery
 from yeet.vision.routed_world import apply_routed_observations
+from yeet.vision.shift_consensus import predict_consensus
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -98,69 +104,7 @@ def get_worker():
     return RoutedWorker()
 
 
-def preserves_entities(baseline, candidates, *, birds=False):
-    available = list(candidates)
-
-    for entity in baseline:
-        matches = [
-            candidate
-            for candidate in available
-            if (not birds or candidate.species == entity.species)
-            and entity.bbox.iou(candidate.bbox) >= 0.30
-        ]
-
-        if not matches:
-            return False
-
-        best = max(
-            matches,
-            key=lambda candidate: entity.bbox.iou(candidate.bbox),
-        )
-
-        available.remove(best)
-
-    return True
-
-
-def select_recovery(baseline, routed):
-    if baseline.ready_to_plan:
-        return baseline
-
-    if not routed.ready_to_plan:
-        return baseline
-
-    if not preserves_entities(
-        baseline.birds,
-        routed.birds,
-        birds=True,
-    ):
-        return baseline
-
-    if not preserves_entities(
-        baseline.pigs,
-        routed.pigs,
-    ):
-        return baseline
-
-    if baseline.loaded_bird is not None:
-        loaded = routed.loaded_bird
-
-        if loaded is None:
-            return baseline
-
-        if loaded.species != baseline.loaded_bird.species:
-            return baseline
-
-        if loaded.bbox.iou(baseline.loaded_bird.bbox) < 0.30:
-            return baseline
-
-    return routed
-
-
 def recover_world(engine, state, image):
-    if state.ready_to_plan:
-        return state
-
     sling = state.slingshot
 
     if (
@@ -173,7 +117,7 @@ def recover_world(engine, state, image):
         return state
 
     try:
-        learned = get_worker().predict(image)
+        learned = predict_consensus(get_worker().predict, image)
 
         hybrid = evaluate_frame(
             engine,
@@ -184,28 +128,63 @@ def recover_world(engine, state, image):
         if hybrid is None:
             return state
 
+        visible = [
+            entity for entity in learned["entities"] if entity not in hybrid["buried"]
+        ]
+
         entities = route_species(
-            learned["entities"],
+            visible,
             hybrid["hybrid"],
         )
 
+        entities = recover_damaged_pigs(
+            image,
+            learned["entities"],
+            entities,
+        )
+
+        baseline = discard_loaded_fragment(state, entities)
+
+        if state.loaded_bird is None:
+            recovered = recover_loaded_roi(
+                image,
+                state.slingshot,
+                entities,
+                get_worker().predict,
+            )
+
+            if recovered is not None:
+                entities = [*entities, recovered]
+
+                print(
+                    "Loaded ROI recovery: "
+                    f"{recovered['kind']} "
+                    f"score={recovered['score']:.3f} "
+                    f"bbox={recovered['bbox']}"
+                )
+
         routed = apply_routed_observations(
-            state,
+            baseline,
             entities,
             settled=True,
             standard_rules=True,
         )
 
         selected = select_recovery(
-            state,
+            baseline,
             routed,
         )
+
+        if selected is baseline:
+            selected = state
 
         print(
             "Routed recovery: "
             f"birds={state.bird_count}->{routed.bird_count} "
             f"pigs={state.pig_count}->{routed.pig_count} "
-            f"accepted={selected is routed}"
+            f"merged_birds={selected.bird_count} "
+            f"merged_pigs={selected.pig_count} "
+            f"accepted={selected is not state}"
         )
 
         return selected

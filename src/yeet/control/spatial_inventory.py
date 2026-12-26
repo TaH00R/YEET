@@ -1,5 +1,6 @@
 from dataclasses import dataclass, replace
 from math import hypot, inf
+from time import sleep
 
 import numpy as np
 
@@ -94,6 +95,41 @@ def loaded_region_matches(reference, current, bbox):
     return mean <= 8.0 and changed <= 0.10
 
 
+def confirm_loaded_reference(
+    reference_image,
+    initial_image,
+    reference,
+    capture,
+    observe,
+    *,
+    attempts=10,
+    interval=0.15,
+):
+    if attempts <= 0 or interval < 0:
+        raise ValueError("Invalid loaded confirmation budget")
+
+    current = initial_image
+
+    for _ in range(attempts):
+        if loaded_region_matches(reference_image, current, reference.loaded_box):
+            return current
+
+        sleep(interval)
+        current = capture()
+
+    observed = observe(current)
+
+    if (
+        observed.loaded_box is None
+        or reference.loaded_box is None
+        or observed.loaded_species != reference.loaded_species
+        or association_cost(reference.loaded_box, observed.loaded_box) == inf
+    ):
+        return None
+
+    return current
+
+
 def retain_loaded_reference(
     reference_image,
     current_image,
@@ -162,6 +198,8 @@ def association_cost(
 def queue_association_cost(
     first: BoundingBox,
     second: BoundingBox,
+    *,
+    vertical_factor: float = 0.85,
 ) -> float:
     extent = min(
         max(first.width, first.height),
@@ -185,7 +223,7 @@ def queue_association_cost(
 
     vertical = max(
         horizontal,
-        min(first.height, second.height) * 0.85,
+        min(first.height, second.height) * vertical_factor,
     )
 
     distance = hypot(
@@ -196,19 +234,152 @@ def queue_association_cost(
     return distance if distance <= 1.0 else inf
 
 
+def blues_queue_cost(first, second):
+    return queue_association_cost(
+        first,
+        second,
+        vertical_factor=1.65,
+    )
+
+
+def is_blues_bridge(left, middle, right):
+    return (
+        left.center.x < middle.center.x < right.center.x
+        and left.right <= right.x
+        and middle.width <= max(left.width, right.width)
+        and middle.intersection_area(left) >= middle.area * 0.18
+        and middle.intersection_area(right) >= middle.area * 0.18
+    )
+
+
+def normalize_blues_queue(frames):
+    if len(frames) < 8:
+        return frames
+
+    normalized = []
+
+    for frame in frames:
+        boxes = sorted(frame.queue, key=lambda box: box.center.x)
+        removed = set()
+
+        for left, middle, right in zip(
+            boxes,
+            boxes[1:],
+            boxes[2:],
+            strict=False,
+        ):
+            if not is_blues_bridge(left, middle, right):
+                continue
+
+            absent = 0
+
+            for other in frames:
+                matches = solve_assignment(
+                    [
+                        [blues_queue_cost(reference, box) for box in other.queue]
+                        for reference in (left, right)
+                    ],
+                    column_count=len(other.queue),
+                )
+
+                if len(matches.pairs) != 2:
+                    continue
+
+                if any(
+                    blues_queue_cost(middle, other.queue[index]) != inf
+                    for index in matches.unmatched_columns
+                ):
+                    continue
+
+                absent += 1
+
+            if absent * 2 >= len(frames):
+                removed.add(middle)
+
+        normalized.append(
+            replace(
+                frame,
+                queue=tuple(box for box in frame.queue if box not in removed),
+            )
+        )
+
+    return tuple(normalized)
+
+
+def is_contained_fragment(box, parent):
+    return (
+        box.area <= parent.area * 0.35
+        and box.intersection_area(parent) >= box.area * 0.90
+    )
+
+
+def suppress_transient_queue_fragments(
+    frames: tuple[InventoryFrame, ...],
+) -> tuple[InventoryFrame, ...]:
+    if len(frames) < 8:
+        return frames
+
+    def matches(first, second):
+        return (
+            min(first.area, second.area) / max(first.area, second.area) >= 0.5
+            and queue_association_cost(first, second) != inf
+        )
+
+    def should_suppress(box, frame):
+        parents = tuple(
+            parent for parent in frame.queue if is_contained_fragment(box, parent)
+        )
+
+        if not parents:
+            return False
+
+        supported_frames = 0
+
+        for sample in frames:
+            candidates = tuple(
+                candidate for candidate in sample.queue if matches(box, candidate)
+            )
+
+            if not candidates:
+                continue
+
+            supported_frames += 1
+
+            if any(
+                not any(
+                    is_contained_fragment(candidate, parent) for parent in sample.queue
+                )
+                for candidate in candidates
+            ):
+                return False
+
+        return supported_frames / len(frames) <= 0.25
+
+    return tuple(
+        replace(
+            frame,
+            queue=tuple(box for box in frame.queue if not should_suppress(box, frame)),
+        )
+        for frame in frames
+    )
+
+
 def resolve_spatial_inventory(
     frames: tuple[InventoryFrame, ...],
     *,
     minimum_track_support: int = 2,
+    require_block_consensus: bool = True,
 ) -> SpatialInventoryConsensus:
     if minimum_track_support < 2:
         raise ValueError("Invalid track support")
+
+    frames = suppress_transient_queue_fragments(frames)
 
     context = resolve_inventory(
         tuple(
             InventoryObservation(
                 0,
-                frame.blocks,
+                frame.blocks if require_block_consensus else 0,
                 frame.loaded_species,
             )
             for frame in frames
@@ -238,7 +409,7 @@ def resolve_spatial_inventory(
     candidates = tuple(
         frame
         for frame in frames
-        if frame.blocks == context.observation.blocks
+        if (not require_block_consensus or frame.blocks == context.observation.blocks)
         and frame.loaded_species == context.observation.loaded_species
         and frame.loaded_box is not None
     )
@@ -273,6 +444,25 @@ def resolve_spatial_inventory(
     if support < 3 or confidence < 0.75:
         return result("unstable_loaded_geometry")
 
+    queue_cost = queue_association_cost
+
+    if context.observation.loaded_species == "blues":
+        normalized = normalize_blues_queue(selected)
+
+        replacements = {
+            id(old): new
+            for old, new in zip(
+                selected,
+                normalized,
+                strict=True,
+            )
+        }
+
+        frames = tuple(replacements.get(id(frame), frame) for frame in frames)
+
+        selected = normalized
+        queue_cost = blues_queue_cost
+
     for frame in selected:
         boxes = sorted(
             frame.queue,
@@ -280,10 +470,7 @@ def resolve_spatial_inventory(
         )
 
         matches = solve_assignment(
-            [
-                [queue_association_cost(reference, box) for box in boxes]
-                for reference, _ in tracks
-            ],
+            [[queue_cost(reference, box) for box in boxes] for reference, _ in tracks],
             column_count=len(boxes),
         )
 
@@ -306,7 +493,7 @@ def resolve_spatial_inventory(
         return result("unconfirmed_extra_detection")
 
     if any(
-        queue_association_cost(first, second) != inf
+        queue_cost(first, second) != inf
         for index, first in enumerate(confirmed)
         for second in confirmed[index + 1 :]
     ):
@@ -314,7 +501,7 @@ def resolve_spatial_inventory(
 
     observation = InventoryObservation(
         count,
-        context.observation.blocks,
+        sorted(frame.blocks for frame in selected)[(len(selected) - 1) // 2],
         context.observation.loaded_species,
     )
 

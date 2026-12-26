@@ -17,23 +17,14 @@ def axis_windows(length, size, overlap):
 
     span = length - size
 
-    intervals = ceil(
-        span / (size - overlap)
-    )
+    intervals = ceil(span / (size - overlap))
 
-    positions = [
-        round(index * span / intervals)
-        for index in range(intervals + 1)
-    ]
+    positions = [round(index * span / intervals) for index in range(intervals + 1)]
 
     windows = []
 
     for index, start in enumerate(positions):
-        left = (
-            0
-            if index == 0
-            else (positions[index - 1] + size + start) / 2
-        )
+        left = 0 if index == 0 else (positions[index - 1] + size + start) / 2
 
         right = (
             length
@@ -124,9 +115,7 @@ def merge_tile_predictions(
 
         boxes = prediction["boxes"]
 
-        offset = boxes.new_tensor(
-            [x, y, x, y]
-        )
+        offset = boxes.new_tensor([x, y, x, y])
 
         boxes = boxes + offset
 
@@ -146,18 +135,11 @@ def merge_tile_predictions(
         scores = prediction["scores"][selected]
         labels = prediction["labels"][selected]
 
-        boxes[:, (0, 2)] = boxes[:, (0, 2)].clamp(
-            0, width
-        )
+        boxes[:, (0, 2)] = boxes[:, (0, 2)].clamp(0, width)
 
-        boxes[:, (1, 3)] = boxes[:, (1, 3)].clamp(
-            0, height
-        )
+        boxes[:, (1, 3)] = boxes[:, (1, 3)].clamp(0, height)
 
-        valid = (
-            (boxes[:, 2] > boxes[:, 0])
-            & (boxes[:, 3] > boxes[:, 1])
-        )
+        valid = (boxes[:, 2] > boxes[:, 0]) & (boxes[:, 3] > boxes[:, 1])
 
         all_boxes.append(boxes[valid])
         all_scores.append(scores[valid])
@@ -201,11 +183,9 @@ def detect_image(
     predictions = []
 
     for start in range(0, len(tiles), batch_size):
-        batch = tiles[start:start + batch_size]
+        batch = tiles[start : start + batch_size]
 
-        tensors = torch.stack(
-            [tile["tensor"] for tile in batch]
-        ).to(device)
+        tensors = torch.stack([tile["tensor"] for tile in batch]).to(device)
 
         logits, geometry = model(tensors)
 

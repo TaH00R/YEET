@@ -2,13 +2,12 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-
 from diagnose_pig_variants import REFERENCES
 
-from yeet.vision.sprite_registry import SpriteRegistry
 from yeet.vision.detectors.sprite_appearance import (
     SpriteAppearanceClassifier,
 )
+from yeet.vision.sprite_registry import SpriteRegistry
 
 ROOT = Path("data/detection/independent_v1/images")
 

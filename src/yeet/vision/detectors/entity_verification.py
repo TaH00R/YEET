@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from math import hypot, isfinite
 from statistics import median
 
+import cv2
 import numpy as np
 
 from yeet.vision.detectors.base import Detection
@@ -20,6 +21,7 @@ class EntityVerificationConfig:
     min_score: float = 0.78
     min_margin: float = 0.025
     max_candidates: int = 128
+    min_pig_skin_fraction: float = 0.08
 
     def __post_init__(self):
         for value in (
@@ -27,6 +29,7 @@ class EntityVerificationConfig:
             self.entity_iou,
             self.min_score,
             self.min_margin,
+            self.min_pig_skin_fraction,
         ):
             if not isfinite(value) or not 0 <= value <= 1:
                 raise ValueError("Invalid verification threshold")
@@ -136,6 +139,22 @@ def make_candidate(
         bbox=tuple(int(value) for value in detection.bbox),
         score=float(detection.score),
     )
+
+
+def pig_skin_fraction(image, bbox):
+    x, y, w, h = bbox
+    region = image[max(0, y) : y + h, max(0, x) : x + w]
+
+    if region.size == 0:
+        return 0.0
+
+    skin = cv2.inRange(
+        cv2.cvtColor(region, cv2.COLOR_BGR2HSV),
+        (46, 90, 80),
+        (68, 255, 255),
+    )
+
+    return float(np.count_nonzero(skin) / skin.size)
 
 
 def candidate_order(candidate):
@@ -767,6 +786,13 @@ class EntityVerifier:
 
                 if not decision.accepted:
                     reason = decision.reason
+
+                elif (
+                    best.species == "pig"
+                    and pig_skin_fraction(image, best.bbox)
+                    < self.config.min_pig_skin_fraction
+                ):
+                    reason = "pig_skin"
 
             elif best.score < self.config.min_score:
                 reason = "low_score"

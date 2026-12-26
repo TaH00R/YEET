@@ -2,11 +2,11 @@ from pathlib import Path
 
 import cv2
 
-from yeet.vision.sprite_registry import SpriteRegistry
 from yeet.vision.detectors.optimized_appearance import (
     OptimizedAppearanceClassifier,
     ShortlistConfig,
 )
+from yeet.vision.sprite_registry import SpriteRegistry
 
 ROOT = Path("data/detection/independent_v1/images")
 

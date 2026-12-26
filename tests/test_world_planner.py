@@ -9,14 +9,18 @@ from yeet.planning.world_planner import (
     WorldPlannerConfig,
     select_blocks,
 )
+from yeet.world.abilities import BirdSpecies, default_ability
 from yeet.world.entities import (
+    Bird,
+    BirdStatus,
     Block,
     EntityObservation,
     Material,
     ObjectShape,
     Pig,
+    Slingshot,
 )
-from yeet.world.geometry import BoundingBox, FrameSize
+from yeet.world.geometry import BoundingBox, FrameSize, Point
 from yeet.world.state import (
     ObservationCoverage,
     PerceptionCoverage,
@@ -158,3 +162,58 @@ def test_default_configuration():
     assert config.projectile_mass > 0
     assert config.max_blocks > 0
     assert config.min_radius <= config.max_radius
+
+
+@pytest.mark.parametrize(
+    ("scaled", "width", "species", "expected"),
+    [
+        (False, 14, BirdSpecies.RED, 10.0),
+        (True, 14, BirdSpecies.RED, 2.5),
+        (True, 28, BirdSpecies.RED, 10.0),
+        (True, 14, BirdSpecies.BLUES, 1.6),
+        (True, 20, BirdSpecies.BLUES, 1.6),
+    ],
+)
+def test_projectile_mass_follows_bird_size(
+    launch_model,
+    position_model,
+    empty_world,
+    scaled,
+    width,
+    species,
+    expected,
+):
+    state = replace(
+        empty_world,
+        birds=(
+            Bird(
+                observation(1, 300, 600, width, width),
+                species,
+                default_ability(species),
+                status=BirdStatus.LOADED,
+            ),
+        ),
+        pigs=(Pig(observation(2, 900, 700, 40, 40)),),
+        slingshot=Slingshot(
+            BoundingBox(290, 600, 40, 100),
+            Point(310, 610),
+            1.0,
+            0.9,
+            "test",
+        ),
+        coverage=PerceptionCoverage(
+            birds=ObservationCoverage.PARTIAL,
+            pigs=ObservationCoverage.PARTIAL,
+        ),
+    )
+    planner = WorldPlanner(
+        launch_model,
+        position_model,
+        gravity=233.456866,
+        config=WorldPlannerConfig(scale_projectile_mass=scaled),
+    )
+
+    result = planner.plan(state, ground_y=850)
+
+    assert result.projectile_mass == pytest.approx(expected)
+    assert result.radius <= (7.5 if species is BirdSpecies.BLUES else width / 2)

@@ -56,8 +56,8 @@ def test_acceleration():
     before = original.velocity_at(0.5)
     after = result.branches[0].velocity_at(0.5)
 
-    assert after.x == pytest.approx(before.x * 1.5)
-    assert after.y == pytest.approx(before.y * 1.5)
+    assert hypot(after.x, after.y) == pytest.approx(690)
+    assert after.x * before.y == pytest.approx(after.y * before.x)
 
 
 def test_three_split_branches():
@@ -72,40 +72,37 @@ def test_three_split_branches():
     assert {branch.label for branch in result.branches} == {"lower", "center", "upper"}
 
 
-def test_split_position_continuity():
+def test_split_branches_spawn_apart():
     original = projectile()
+    config = AbilityPredictionConfig()
 
-    result = predict_ability(
-        original,
-        BirdAbility.SPLIT,
-        0.5,
-    )
+    result = predict_ability(original, BirdAbility.SPLIT, 0.5)
 
-    expected = original.position_at(0.5)
+    position = original.position_at(0.5)
+    velocity = original.velocity_at(0.5)
+    lower, center, upper = (branch.position_at(0.5) for branch in result.branches)
 
-    for branch in result.branches:
-        assert branch.position_at(0.5) == expected
+    assert center == position
+    assert lower.distance_to(position) == pytest.approx(config.split_spawn_offset)
+    assert upper.distance_to(position) == pytest.approx(config.split_spawn_offset)
+
+    along = (upper.x - lower.x) * velocity.x + (upper.y - lower.y) * velocity.y
+
+    assert along == pytest.approx(0.0, abs=1e-6)
+    assert upper.y > lower.y
 
 
-def test_split_speed_preserved():
-    original = projectile()
+@pytest.mark.parametrize("speed", [200.0, 300.0, 400.0])
+def test_split_kick_does_not_depend_on_speed(speed):
+    original = Projectile(Point(0.0, 0.0), Point(speed, 0.0), 230.0)
 
-    result = predict_ability(
-        original,
-        BirdAbility.SPLIT,
-        0.5,
-    )
+    result = predict_ability(original, BirdAbility.SPLIT, 1e-9)
 
-    before = original.velocity_at(0.5)
-    speed = hypot(before.x, before.y)
+    lower, center, upper = (branch.velocity_at(1e-9) for branch in result.branches)
 
-    for branch in result.branches:
-        velocity = branch.velocity_at(0.5)
-
-        assert hypot(
-            velocity.x,
-            velocity.y,
-        ) == pytest.approx(speed)
+    assert upper.y - center.y == pytest.approx(82.0, abs=1e-3)
+    assert center.y - lower.y == pytest.approx(82.0, abs=1e-3)
+    assert upper.x == pytest.approx(speed, abs=1e-3)
 
 
 def test_split_center_unchanged():
@@ -143,7 +140,7 @@ def test_unsupported_activation_rejected():
 def test_invalid_configuration():
     with pytest.raises(ValueError):
         AbilityPredictionConfig(
-            acceleration_multiplier=0.5,
+            dash_speed=-1.0,
         )
 
 
@@ -384,7 +381,6 @@ def test_custom_explosion_radius():
     "ability",
     [
         BirdAbility.ACCELERATE,
-        BirdAbility.SPLIT,
         BirdAbility.EGG_DROP,
         BirdAbility.BOOMERANG,
         BirdAbility.BUBBLE_LIFT,

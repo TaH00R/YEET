@@ -303,3 +303,29 @@ def test_conflicting_area_scoring_modes_rejected():
                 explosion_budget=20000.0,
             ),
         )
+
+
+def test_activation_stays_within_the_latest_time():
+    pigs = (make_pig(1, 190, 60, 80),)
+
+    def latest(**options):
+        result = search(
+            BirdAbility.SPLIT,
+            pigs,
+            AbilitySearchConfig(duration=3.0, **options),
+        )
+
+        return max(
+            candidate.activation_time
+            for candidate in result.candidates
+            if candidate.activated
+        )
+
+    assert latest() > 1.0
+    assert latest(maximum_activation=1.0) <= 1.0
+
+
+@pytest.mark.parametrize("maximum", [0.0, 6.0])
+def test_invalid_latest_activation_is_rejected(maximum):
+    with pytest.raises(ValueError):
+        AbilitySearchConfig(duration=5.0, maximum_activation=maximum)

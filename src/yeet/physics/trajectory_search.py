@@ -1,6 +1,6 @@
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from math import isfinite
+from math import ceil, isfinite
 
 from yeet.physics.collision import CollisionBox, CollisionScene
 from yeet.physics.collision_planner import (
@@ -13,6 +13,8 @@ from yeet.physics.shot_planner import (
     ShotDomain,
 )
 from yeet.world.geometry import Point
+
+SWEEP_EXTENT = 15
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +134,24 @@ def _select_diverse(
     return selected
 
 
+def _clear_alternative(
+    result: CollisionAwareShot,
+    candidates: Sequence[CollisionAwareShot],
+    tolerance: float,
+    is_clear: Callable[[CollisionAwareShot], bool],
+) -> CollisionAwareShot:
+    if is_clear(result):
+        return result
+
+    alternatives = (
+        candidate
+        for candidate in sorted(candidates, key=_rank)
+        if candidate.plan.miss_distance <= tolerance
+    )
+
+    return next(filter(is_clear, alternatives), result)
+
+
 def search_trajectories(
     target: Point,
     launch_model: LaunchModel,
@@ -141,6 +161,8 @@ def search_trajectories(
     radius: float = 0,
     domain: ShotDomain | None = None,
     config: SearchConfig = SearchConfig(),
+    is_clear: Callable[[CollisionAwareShot], bool] | None = None,
+    clear_tolerance: float = 0,
 ) -> SearchResult:
     if domain is None:
         domain = ShotDomain()
@@ -158,6 +180,7 @@ def search_trajectories(
 
     visited: set[tuple[float, float]] = set()
     candidates: list[CollisionAwareShot] = []
+    obstructed: list[CollisionAwareShot] = []
 
     evaluated = 0
     valid = 0
@@ -202,6 +225,7 @@ def search_trajectories(
 
         if candidate.blocked:
             blocked += 1
+            obstructed.append(candidate)
             return
 
         candidates.append(candidate)
@@ -218,11 +242,32 @@ def search_trajectories(
         ):
             consider(distance, angle)
 
-    beam = _select_diverse(
-        candidates,
-        config.beam_width,
-        config.minimum_separation,
-    )
+    def select_beam() -> list[CollisionAwareShot]:
+        return [
+            shot
+            for group in (candidates, obstructed)
+            for shot in _select_diverse(
+                group,
+                config.beam_width,
+                config.minimum_separation,
+            )
+        ]
+
+    def sweep_neighborhood(center: CollisionAwareShot) -> None:
+        step = max(
+            min(config.refinement_steps, default=config.coarse_step),
+            config.minimum_separation / SWEEP_EXTENT,
+        )
+        extent = ceil(config.minimum_separation / step)
+
+        for dx in range(-extent, extent + 1):
+            for da in range(-extent, extent + 1):
+                consider(
+                    center.plan.distance + dx * step,
+                    center.plan.angle + da * step,
+                )
+
+    beam = select_beam()
 
     for step in config.refinement_steps:
         for center in beam:
@@ -239,17 +284,33 @@ def search_trajectories(
                         center.plan.angle + da * step,
                     )
 
-        beam = _select_diverse(
-            candidates,
-            config.beam_width,
-            config.minimum_separation,
-        )
+        beam = select_beam()
 
     results = _select_diverse(
         candidates,
         config.max_results,
         config.minimum_separation,
     )
+
+    if is_clear is not None:
+        for result in results:
+            if result.plan.miss_distance > clear_tolerance or is_clear(result):
+                continue
+
+            if _clear_alternative(result, candidates, clear_tolerance, is_clear) is (
+                result
+            ):
+                sweep_neighborhood(result)
+
+        results = [
+            _clear_alternative(
+                result,
+                candidates,
+                clear_tolerance,
+                is_clear,
+            )
+            for result in results
+        ]
 
     return SearchResult(
         candidates=tuple(results),

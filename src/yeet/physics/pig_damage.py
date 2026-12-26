@@ -28,7 +28,7 @@ PIG_PROPERTIES = MappingProxyType(
 @dataclass(frozen=True, slots=True)
 class PigDamageConfig:
     reference_area: float = 100.0
-    reference_break_energy: float = 4000.0
+    reference_break_energy: float = 6600.0
     damage_efficiency: float = 0.7
 
     def __post_init__(self):

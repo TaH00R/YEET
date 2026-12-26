@@ -11,6 +11,7 @@ class ShotCandidate:
     impact_speed: float
     flight_time: float
     target_id: int | None
+    grazing: bool = False
 
     def __post_init__(self):
         for value in (

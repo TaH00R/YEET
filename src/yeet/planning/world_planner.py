@@ -1,13 +1,24 @@
 from dataclasses import dataclass
 from math import isfinite
+from types import MappingProxyType
 
 from yeet.physics.launch_model import LaunchModel
+from yeet.physics.projectile_mass import (
+    ProjectileMassConfig,
+    estimate_projectile_mass,
+)
 from yeet.physics.shot_planner import LaunchPositionModel, ShotDomain
 from yeet.physics.support_graph import build_support_graph
+from yeet.planning.path_risk import breakable_blocks
 from yeet.planning.planner import PlanningResult, plan_level
+from yeet.world.abilities import BirdSpecies
 from yeet.world.entities import Block
 from yeet.world.geometry import SlingshotCoordinates
 from yeet.world.state import WorldState
+
+MINIMUM_MASS_RATIO = 0.16
+SPECIES_DENSITY = ((BirdSpecies.BLUES, 0.45),)
+COLLISION_EXTENT = MappingProxyType({BirdSpecies.BLUES: 7.5})
 
 
 @dataclass(frozen=True, slots=True)
@@ -15,7 +26,9 @@ class WorldPlannerConfig:
     min_block_score: float = 0.70
     structure_margin: float = 0.15
     max_blocks: int = 128
+    support_gap_ratio: float = 0.015
     projectile_mass: float = 10.0
+    scale_projectile_mass: bool = False
     min_radius: float = 2.0
     max_radius: float = 40.0
 
@@ -25,6 +38,9 @@ class WorldPlannerConfig:
 
         if not 0 < self.structure_margin <= 1:
             raise ValueError("Invalid structure margin")
+
+        if not 0 <= self.support_gap_ratio <= 1:
+            raise ValueError("Invalid support gap")
 
         if self.max_blocks < 1:
             raise ValueError("Invalid block limit")
@@ -44,6 +60,7 @@ class WorldPlanningResult:
     radius: float
     considered_blocks: tuple[Block, ...]
     rejected_blocks: int
+    projectile_mass: float = 10.0
 
     @property
     def best(self):
@@ -52,6 +69,31 @@ class WorldPlanningResult:
     @property
     def productive(self) -> bool:
         return self.planning.productive
+
+
+def connected_overhead(selected, overhead, gap):
+    connected = []
+    frontier = list(selected)
+    remaining = list(overhead)
+
+    while frontier and remaining:
+        reached = [
+            block
+            for block in remaining
+            if any(
+                block.bbox.x <= support.bbox.right
+                and block.bbox.right >= support.bbox.x
+                and block.bbox.y - gap <= support.bbox.bottom
+                and block.bbox.bottom + gap >= support.bbox.y
+                for support in frontier
+            )
+        ]
+        identifiers = {block.id for block in reached}
+        remaining = [block for block in remaining if block.id not in identifiers]
+        connected.extend(reached)
+        frontier = reached
+
+    return connected
 
 
 def select_blocks(
@@ -63,7 +105,6 @@ def select_blocks(
 
     margin = state.frame_size.width * config.structure_margin
 
-    left = min(pig.bbox.x for pig in state.pigs) - margin
     right = max(pig.bbox.right for pig in state.pigs) + margin
 
     vertical_margin = state.frame_size.height * 0.10
@@ -72,17 +113,30 @@ def select_blocks(
 
     anchor = state.slingshot.anchor
 
-    candidates = [
+    nearby = [
         block
         for block in state.blocks
         if (
             block.score >= config.min_block_score
             and block.center.x > anchor.x
-            and block.center.y >= top
-            and block.bbox.right >= left
+            and block.center.x > state.slingshot.bbox.right
             and block.bbox.x <= right
+            and not any(
+                block.bbox.intersection_area(bird.bbox) >= block.bbox.area * 0.50
+                for bird in state.birds
+            )
         )
     ]
+
+    candidates = [block for block in nearby if block.center.y >= top]
+
+    candidates.extend(
+        connected_overhead(
+            candidates,
+            [block for block in nearby if block.center.y < top],
+            state.frame_size.height * config.support_gap_ratio,
+        )
+    )
 
     candidates.sort(
         key=lambda block: (
@@ -149,8 +203,25 @@ class WorldPlanner:
 
         radius = max(
             self.config.min_radius,
-            min(self.config.max_radius, radius),
+            min(
+                self.config.max_radius,
+                COLLISION_EXTENT.get(bird.species, radius),
+                radius,
+            ),
         )
+
+        projectile_mass = self.config.projectile_mass
+
+        if self.config.scale_projectile_mass:
+            projectile_mass = estimate_projectile_mass(
+                bird.species,
+                radius,
+                ProjectileMassConfig(
+                    reference_mass=projectile_mass,
+                    minimum_ratio=MINIMUM_MASS_RATIO,
+                    species_density=SPECIES_DENSITY,
+                ),
+            )
 
         blocks = select_blocks(
             state,
@@ -170,9 +241,10 @@ class WorldPlanner:
             position_model=self.position_model,
             gravity=self.gravity,
             ground_y=ground_y,
-            projectile_mass=self.config.projectile_mass,
+            projectile_mass=projectile_mass,
             radius=radius,
             domain=self.domain,
+            breakable=breakable_blocks(bird.species, blocks),
         )
 
         return WorldPlanningResult(
@@ -182,4 +254,5 @@ class WorldPlanner:
             radius=radius,
             considered_blocks=blocks,
             rejected_blocks=len(state.blocks) - len(blocks),
+            projectile_mass=projectile_mass,
         )

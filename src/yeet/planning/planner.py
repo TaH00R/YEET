@@ -3,6 +3,7 @@ from math import isfinite
 
 from yeet.physics.collision import CollisionScene
 from yeet.physics.collision_coordinates import to_collision_box
+from yeet.physics.collision_planner import CollisionAwareShot
 from yeet.physics.launch_model import LaunchModel
 from yeet.physics.shot_planner import (
     LaunchPositionModel,
@@ -19,17 +20,23 @@ from yeet.planning.evaluation import (
     EvaluationConfig,
     ShotEvaluation,
 )
+from yeet.planning.path_risk import (
+    grazes_obstacle,
+    penetrated_blocks,
+    without_blocks,
+)
 from yeet.planning.ranking import RankingResult, rank_shots
 from yeet.planning.trajectory_adapter import (
     trajectory_to_candidate,
 )
+from yeet.world.entities import Pig
 from yeet.world.geometry import SlingshotCoordinates
 
 DEFAULT_SEARCH_CONFIG = SearchConfig(
     coarse_step=4.0,
     refinement_steps=(1.0, 0.2),
-    beam_width=4,
-    max_results=3,
+    beam_width=5,
+    max_results=5,
 )
 
 
@@ -63,6 +70,7 @@ def plan_level(
     domain: ShotDomain | None = None,
     search_config: SearchConfig = DEFAULT_SEARCH_CONFIG,
     evaluation_config: EvaluationConfig = DEFAULT_EVALUATION_CONFIG,
+    breakable: frozenset[int] = frozenset(),
 ) -> PlanningResult:
     if not isfinite(gravity) or gravity <= 0:
         raise ValueError("Invalid gravity")
@@ -90,6 +98,16 @@ def plan_level(
         radius,
     )
 
+    def is_clear(trajectory: CollisionAwareShot) -> bool:
+        projectile = trajectory.plan.projectile
+        contact = scene.first_collision(projectile, trajectory.plan.flight_time)
+
+        return contact is not None and not grazes_obstacle(
+            projectile,
+            scene,
+            contact.time,
+        )
+
     candidates: list[ShotCandidate] = []
 
     seen: set[tuple[float, float]] = set()
@@ -108,7 +126,10 @@ def plan_level(
         target = coordinates.to_relative(entity.bbox.center)
 
         obstacles = tuple(
-            box for obstacle_id, box in boxes.items() if obstacle_id != identifier
+            box
+            for obstacle_id, box in boxes.items()
+            if obstacle_id != identifier
+            and not (isinstance(entity, Pig) and obstacle_id in breakable)
         )
 
         result = search_trajectories(
@@ -120,6 +141,8 @@ def plan_level(
             radius=radius,
             domain=domain,
             config=search_config,
+            is_clear=is_clear if isinstance(entity, Pig) else None,
+            clear_tolerance=min(entity.bbox.width, entity.bbox.height) / 2,
         )
 
         evaluated_trajectories += result.evaluated
@@ -139,10 +162,21 @@ def plan_level(
 
             seen.add(key)
 
+            penetrated = (
+                penetrated_blocks(
+                    trajectory.plan.projectile,
+                    scene,
+                    trajectory.plan.flight_time,
+                    breakable,
+                )
+                if isinstance(entity, Pig)
+                else frozenset()
+            )
+
             candidate = trajectory_to_candidate(
                 candidate_id=len(candidates),
                 trajectory=trajectory,
-                scene=scene,
+                scene=without_blocks(scene, penetrated),
                 projectile_mass=projectile_mass,
             )
 

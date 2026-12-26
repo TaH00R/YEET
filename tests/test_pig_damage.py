@@ -1,5 +1,7 @@
 from dataclasses import replace
 
+import pytest
+
 from yeet.physics.falling import predict_falling_impact
 from yeet.physics.pig_damage import (
     PIG_PROPERTIES,
@@ -133,3 +135,26 @@ def test_falling_block_eliminates_pig():
     assert result.eliminated
     assert not result.destroyed
     assert result.target_removed
+
+
+def observed_pig(width, height):
+    bbox = BoundingBox(0, 0, width, height)
+
+    return Pig(EntityObservation(1, bbox.center, bbox, 0.9))
+
+
+BLUE = 1.6
+
+
+@pytest.mark.parametrize("size", [(50, 45), (56, 51)])
+def test_unsplit_blue_does_not_eliminate_helmet_pig(size):
+    assert not predict_pig_damage(observed_pig(*size), BLUE, 521).eliminated
+
+
+@pytest.mark.parametrize("size", [(62, 56), (69, 62)])
+def test_moustache_pig_needs_the_whole_split(size):
+    pig = observed_pig(*size)
+
+    assert not predict_pig_damage(pig, BLUE, 554).eliminated
+    assert predict_pig_damage(pig, 3 * BLUE, 470).eliminated
+    assert predict_pig_damage(pig, 7.6, 470).eliminated

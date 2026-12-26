@@ -3,6 +3,7 @@ from math import hypot
 from yeet.physics.collision import CollisionScene
 from yeet.physics.collision_planner import CollisionAwareShot
 from yeet.planning.candidate import ShotCandidate
+from yeet.planning.path_risk import grazes_obstacle
 
 
 def trajectory_to_candidate(
@@ -47,4 +48,8 @@ def trajectory_to_candidate(
         impact_speed=impact_speed,
         flight_time=flight_time,
         target_id=target_id,
+        grazing=(
+            collision is not None
+            and grazes_obstacle(plan.projectile, scene, flight_time)
+        ),
     )

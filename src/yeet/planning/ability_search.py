@@ -48,6 +48,8 @@ class AbilitySearchConfig:
     area_weight: float = 0.0
     minimum_gain: float = 1e-6
     area_damage_config: AreaDamageConfig | None = None
+    full_split_mass: bool = False
+    maximum_activation: float | None = None
 
     def __post_init__(self):
         if not isfinite(self.duration) or self.duration <= 0:
@@ -64,6 +66,11 @@ class AbilitySearchConfig:
 
         if self.area_damage_config is not None and self.area_weight:
             raise ValueError("Cannot combine area scoring modes")
+
+        if self.maximum_activation is not None and not (
+            self.minimum_activation < self.maximum_activation <= self.duration
+        ):
+            raise ValueError("Invalid maximum activation")
 
         if self.minimum_activation >= self.duration:
             raise ValueError("Invalid minimum activation")
@@ -223,6 +230,7 @@ def search_activation(
             radius=radius,
             duration=config.duration,
             config=evaluation_config,
+            full_split_mass=config.full_split_mass,
         )
 
         if config.area_damage_config is None:
@@ -273,6 +281,9 @@ def search_activation(
         )
         - config.collision_margin
     )
+
+    if config.maximum_activation is not None:
+        upper = min(upper, config.maximum_activation)
 
     if ability not in SUPPORTED_ABILITIES or upper < lower:
         return AbilitySearchResult(

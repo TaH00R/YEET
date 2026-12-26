@@ -17,11 +17,13 @@ from yeet.world.entities import Block, Pig
 class AreaDamageConfig:
     explosion_budget: float = 0.0
     shockwave_budget: float = 0.0
+    egg_drop_budget: float = 0.0
 
     def __post_init__(self):
         for value in (
             self.explosion_budget,
             self.shockwave_budget,
+            self.egg_drop_budget,
         ):
             if not isfinite(value) or value < 0:
                 raise ValueError("Invalid area damage budget")
@@ -32,6 +34,9 @@ class AreaDamageConfig:
 
         if ability == BirdAbility.SHOCKWAVE:
             return self.shockwave_budget
+
+        if ability == BirdAbility.EGG_DROP:
+            return self.egg_drop_budget
 
         return 0.0
 

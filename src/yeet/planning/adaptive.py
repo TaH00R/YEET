@@ -13,6 +13,7 @@ from yeet.planning.exploration import (
     parameter_distance,
     propose_parameters,
 )
+from yeet.planning.path_risk import grazes_obstacle
 from yeet.planning.trajectory_identity import TrajectoryMemory
 from yeet.world.geometry import Point
 
@@ -104,13 +105,14 @@ class AdaptiveShotContext:
             candidate_id=candidate_id,
             pullback_distance=distance,
             pullback_angle=angle,
-            projectile_mass=self.planner.config.projectile_mass,
+            projectile_mass=self.result.projectile_mass,
             impact_speed=hypot(
                 collision.velocity.x,
                 collision.velocity.y,
             ),
             flight_time=collision.time,
             target_id=target_id,
+            grazing=grazes_obstacle(projectile, self.scene, collision.time),
         )
 
         return evaluate_shot(
@@ -168,7 +170,7 @@ def select_adaptive(
             key=lambda item: item.utility,
         )
 
-    centers = best_experiences(experiences)
+    centers = tuple(item for item in best_experiences(experiences) if item.stars > 0)
 
     def novelty(evaluation):
         parameters = shot_parameters(evaluation)
@@ -194,6 +196,12 @@ def select_adaptive(
                 for item in centers
             ),
             default=0.0,
+        )
+
+    if not centers:
+        return max(
+            available,
+            key=lambda item: item.utility + 40 * min(novelty(item), 3.0),
         )
 
     if len(experiences) % 4 == 3:

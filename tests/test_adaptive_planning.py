@@ -345,3 +345,24 @@ def test_exhausted_strategy_pool():
         )
         is None
     )
+
+
+def test_defeat_does_not_attract_weak_nearby_shots():
+    failed = experience(distance=49.2, angle=63.4, stars=0, score=None, shots=3)
+    nearby = evaluation(49.6, 65.6, utility=160)
+    strong = evaluation(53.2, 31.4, utility=4938)
+
+    assert select_adaptive([nearby, strong], (failed,), ((49.2, 63.4),)) is strong
+
+
+def test_three_defeats_still_prefer_strong_shots():
+    failed = tuple(
+        experience(distance=49 + index, angle=63, stars=0, score=None, shots=3)
+        for index in range(3)
+    )
+    strong = evaluation(53.2, 61.0, utility=4938)
+    distant = evaluation(90, 15, utility=160)
+
+    excluded = tuple((item.distance, item.angle) for item in failed)
+
+    assert select_adaptive([distant, strong], failed, excluded) is strong

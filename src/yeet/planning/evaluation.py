@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from math import isfinite
+from math import hypot, isfinite
 
 from yeet.physics.destruction import (
     DestructionResult,
@@ -18,6 +18,9 @@ class EvaluationConfig:
     fallen_pig_reward: float = 250.0
     completion_bonus: float = 10000.0
     flight_time_penalty: float = 25.0
+    grazing_penalty: float = 250.0
+    pig_access_bonus: float = 300.0
+    pig_access_range: float = 4.0
 
     def __post_init__(self):
         for value in (
@@ -27,6 +30,9 @@ class EvaluationConfig:
             self.fallen_pig_reward,
             self.completion_bonus,
             self.flight_time_penalty,
+            self.grazing_penalty,
+            self.pig_access_bonus,
+            self.pig_access_range,
         ):
             if not isfinite(value) or value < 0:
                 raise ValueError("Invalid evaluation weight")
@@ -56,6 +62,26 @@ class ShotEvaluation:
             return 0.0
 
         return self.eliminated_pigs / total
+
+
+def pig_access(graph, target_id, pig_ids, reach):
+    target = graph.entities[target_id].bbox
+    best = 0.0
+
+    for identifier in pig_ids:
+        pig = graph.entities[identifier].bbox
+
+        gap = hypot(
+            max(0.0, pig.x - target.x - target.width, target.x - pig.x - pig.width),
+            max(0.0, pig.y - target.y - target.height, target.y - pig.y - pig.height),
+        )
+
+        limit = reach * max(pig.width, pig.height)
+
+        if limit > 0:
+            best = max(best, 1.0 - gap / limit)
+
+    return best
 
 
 def evaluate_shot(
@@ -120,6 +146,17 @@ def evaluate_shot(
         utility += config.completion_bonus
 
     utility -= config.flight_time_penalty * candidate.flight_time
+
+    if reward > 0 and eliminated == 0 and pig_ids:
+        utility += config.pig_access_bonus * pig_access(
+            graph,
+            candidate.target_id,
+            pig_ids,
+            config.pig_access_range,
+        )
+
+    if candidate.grazing:
+        utility -= config.grazing_penalty
 
     return ShotEvaluation(
         candidate=candidate,

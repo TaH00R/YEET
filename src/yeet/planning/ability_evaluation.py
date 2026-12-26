@@ -14,6 +14,7 @@ from yeet.physics.trajectory import Trajectory
 from yeet.planning.evaluation import (
     DEFAULT_EVALUATION_CONFIG,
     EvaluationConfig,
+    pig_access,
 )
 from yeet.world.entities import Pig
 from yeet.world.geometry import Point, SlingshotCoordinates
@@ -120,6 +121,7 @@ def evaluate_ability(
     radius: float = 0.0,
     duration: float = 5.0,
     config: EvaluationConfig = DEFAULT_EVALUATION_CONFIG,
+    full_split_mass: bool = False,
 ) -> AbilityEvaluation:
     if not isfinite(projectile_mass) or projectile_mass <= 0:
         raise ValueError("Invalid projectile mass")
@@ -194,9 +196,11 @@ def evaluate_ability(
             branch_count = len(prediction.branches)
 
             if branch_count:
-                branch_mass = projectile_mass / branch_count
+                divisor = 1 if full_split_mass else branch_count
 
-                branch_radius = radius / sqrt(branch_count)
+                branch_mass = projectile_mass / divisor
+
+                branch_radius = radius / sqrt(divisor)
 
                 branch_scene = CollisionScene(
                     boxes,
@@ -259,6 +263,7 @@ def evaluate_ability(
     destroyed: set[int] = set()
     fallen_pigs: set[int] = set()
     fallen_blocks: set[int] = set()
+    delivered: dict[int, float] = {}
 
     for impact in impacts:
         target = impact.target_id
@@ -269,10 +274,16 @@ def evaluate_ability(
         if target in graph.indestructible:
             continue
 
+        mass = impact.mass
+
+        if full_split_mass:
+            mass += delivered.get(target, 0.0)
+            delivered[target] = mass
+
         result = simulate_destruction(
             graph=graph,
             target_id=target,
-            projectile_mass=impact.mass,
+            projectile_mass=mass,
             impact_speed=impact.speed,
             ground_y=ground_y,
             gravity=prediction.initial.gravity,
@@ -330,6 +341,12 @@ def evaluate_ability(
     )
 
     utility = reward - (config.flight_time_penalty * flight_time)
+
+    if reward > 0 and not eliminated and pig_ids:
+        utility += config.pig_access_bonus * max(
+            pig_access(graph, impact.target_id, pig_ids, config.pig_access_range)
+            for impact in impacts
+        )
 
     if pig_ids and remaining_pigs == 0:
         utility += config.completion_bonus

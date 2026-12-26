@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from math import cos, isfinite, radians, sin
+from math import hypot, isfinite
 
 from yeet.physics.projectile import Projectile
 from yeet.world.abilities import BirdAbility
@@ -8,9 +8,9 @@ from yeet.world.geometry import Point
 
 @dataclass(frozen=True, slots=True)
 class AbilityPredictionConfig:
-    acceleration_multiplier: float = 1.5
-    split_angle: float = 12.0
-    split_speed_multiplier: float = 1.0
+    dash_speed: float = 690.0
+    split_kick_speed: float = 82.0
+    split_spawn_offset: float = 12.0
     explosion_radius: float = 70.0
     egg_drop_speed: float = 140.0
     recoil_multiplier: float = 0.7
@@ -20,17 +20,10 @@ class AbilityPredictionConfig:
     bubble_radius: float = 45.0
 
     def __post_init__(self):
-        if (
-            not isfinite(self.acceleration_multiplier)
-            or self.acceleration_multiplier <= 1.0
-        ):
-            raise ValueError("Invalid acceleration multiplier")
-
-        if not isfinite(self.split_angle) or not 0 < self.split_angle < 90:
-            raise ValueError("Invalid split angle")
-
         for name in (
-            "split_speed_multiplier",
+            "dash_speed",
+            "split_kick_speed",
+            "split_spawn_offset",
             "explosion_radius",
             "egg_drop_speed",
             "recoil_multiplier",
@@ -135,12 +128,19 @@ class AbilityPrediction:
         return self.contact_effect is not None
 
 
-def rotate_velocity(velocity, angle):
-    theta = radians(angle)
+def perpendicular_direction(velocity):
+    speed = hypot(velocity.x, velocity.y)
 
+    if speed <= 1e-8:
+        return Point(0.0, 1.0)
+
+    return Point(-velocity.y / speed, velocity.x / speed)
+
+
+def offset_point(point, direction, amount):
     return Point(
-        velocity.x * cos(theta) - velocity.y * sin(theta),
-        velocity.x * sin(theta) + velocity.y * cos(theta),
+        point.x + direction.x * amount,
+        point.y + direction.y * amount,
     )
 
 
@@ -206,9 +206,11 @@ def predict_ability(
     contact_effect = None
 
     if ability == BirdAbility.ACCELERATE:
+        speed = hypot(velocity.x, velocity.y)
+
         boosted = scale_velocity(
             velocity,
-            config.acceleration_multiplier,
+            max(1.0, config.dash_speed / speed) if speed > 0 else 1.0,
         )
 
         branches = (
@@ -222,23 +224,20 @@ def predict_ability(
         )
 
     elif ability == BirdAbility.SPLIT:
-        velocity = scale_velocity(
-            velocity,
-            config.split_speed_multiplier,
-        )
+        normal = perpendicular_direction(velocity)
 
         branches = tuple(
             make_branch(
-                position,
-                rotate_velocity(velocity, angle),
+                offset_point(position, normal, side * config.split_spawn_offset),
+                offset_point(velocity, normal, side * config.split_kick_speed),
                 gravity,
                 activation_time,
                 label,
             )
-            for label, angle in (
-                ("lower", -config.split_angle),
-                ("center", 0.0),
-                ("upper", config.split_angle),
+            for label, side in (
+                ("lower", -1),
+                ("center", 0),
+                ("upper", 1),
             )
         )
 

@@ -339,3 +339,119 @@ def test_invalid_gravity(
             position_model,
             gravity,
         )
+
+
+def test_narrow_opening_between_coarse_samples(
+    launch_model,
+    position_model,
+    target,
+):
+    config = SearchConfig(coarse_step=4.0, refinement_steps=(1.0, 0.2))
+    direct = min(
+        (
+            evaluate_shot(
+                target,
+                distance,
+                30 + offset / 5,
+                launch_model,
+                position_model,
+                200,
+            )
+            for distance in (31, 31.4, 31.8, 32.2, 32.6)
+            for offset in range(-10, 11)
+        ),
+        key=lambda shot: shot.miss_distance,
+    )
+    time = (200 - direct.projectile.origin.x) / direct.projectile.velocity.x
+    height = direct.projectile.position_at(time).y
+    walls = [
+        CollisionBox("lower", Point(195, -10000), Point(205, height - 3)),
+        CollisionBox("upper", Point(195, height + 3), Point(205, 10000)),
+    ]
+
+    result = search_trajectories(
+        target,
+        launch_model,
+        position_model,
+        200,
+        obstacles=walls,
+        config=config,
+    )
+
+    assert result.reachable
+    assert not result.best.blocked
+
+
+def test_clear_alternative_replaces_risky_result(
+    launch_model,
+    position_model,
+    target,
+):
+    def search(**options):
+        return search_trajectories(
+            target,
+            launch_model,
+            position_model,
+            200,
+            **options,
+        )
+
+    risky = search().best.plan
+
+    def is_clear(shot):
+        return shot.plan.angle > risky.angle + 1
+
+    result = search(is_clear=is_clear, clear_tolerance=20)
+
+    assert is_clear(result.best)
+    assert result.best.plan.miss_distance <= 20
+
+
+def test_risky_result_is_kept_without_an_alternative(
+    launch_model,
+    position_model,
+    target,
+):
+    result = search_trajectories(
+        target,
+        launch_model,
+        position_model,
+        200,
+        is_clear=lambda shot: False,
+        clear_tolerance=20,
+    )
+
+    assert result.reachable
+
+
+def test_neighborhood_sweep_finds_an_unsampled_clear_shot(
+    launch_model,
+    position_model,
+    target,
+):
+    config = SearchConfig(coarse_step=4.0, refinement_steps=(1.0, 0.2))
+
+    def search(**options):
+        return search_trajectories(
+            target,
+            launch_model,
+            position_model,
+            200,
+            config=config,
+            **options,
+        )
+
+    risky = search().best.plan
+    wanted = (round(risky.distance + 1.8, 1), round(risky.angle + 2.2, 1))
+
+    result = search(
+        is_clear=lambda shot: (
+            (round(shot.plan.distance, 1), round(shot.plan.angle, 1)) == wanted
+        ),
+        clear_tolerance=200,
+    )
+
+    assert (
+        round(result.best.plan.distance, 1),
+        round(result.best.plan.angle, 1),
+    ) == wanted

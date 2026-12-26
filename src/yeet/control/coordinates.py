@@ -96,3 +96,29 @@ class CoordinateMapper:
         device = self.image_to_device(point)
 
         return round(device.x), round(device.y)
+
+
+@dataclass(frozen=True, slots=True)
+class PullbackDelivery:
+    mapper: CoordinateMapper
+    anchor: Point
+    scale: float
+
+    def __post_init__(self) -> None:
+        if not math.isfinite(self.scale) or self.scale <= 0:
+            raise ValueError("Invalid pullback scale")
+
+    def __call__(self, pullback):
+        device = self.mapper.image_to_device(
+            Point(
+                self.anchor.x - pullback.x * self.scale,
+                self.anchor.y + pullback.y * self.scale,
+            )
+        )
+
+        reached = self.mapper.device_to_image(Point(round(device.x), round(device.y)))
+
+        return type(pullback)(
+            (self.anchor.x - reached.x) / self.scale,
+            (reached.y - self.anchor.y) / self.scale,
+        )

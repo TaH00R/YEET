@@ -273,6 +273,7 @@ def plan_world_abilities(
         config=replace(
             planner.config,
             projectile_mass=projectile_mass,
+            scale_projectile_mass=False,
         ),
     )
 

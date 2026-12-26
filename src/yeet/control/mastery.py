@@ -68,6 +68,56 @@ def validate_opening(scene, guard):
         raise RuntimeError("Navigation appears to have reopened the previous level")
 
 
+def reaches_target(result, target_stars=3):
+    if not result or result.get("complete") is not True:
+        return False
+
+    stars = result.get("stars")
+
+    return (
+        result.get("state") == "victory"
+        and type(stars) is int
+        and stars >= target_stars
+    )
+
+
+def refused_before_launch(report):
+    return (
+        report.get("worker_error") is True
+        and report.get("executed") is False
+        and report.get("launch_started") is False
+        and "focus" not in (report.get("worker_failure") or "")
+    )
+
+
+def completed_levels(history):
+    return sum(
+        level["status"] in ("mastered", "completed") for level in history["levels"]
+    )
+
+
+def restore_campaign(history):
+    if history.get("schema_version") != 1:
+        raise ValueError("Unsupported history version")
+
+    levels = history["levels"]
+
+    finished = [level["status"] in ("mastered", "completed") for level in levels]
+
+    if False in finished[:-1]:
+        raise ValueError("Campaign contains an unfinished earlier level")
+
+    for level in levels:
+        for attempt in level["attempts"]:
+            if attempt["status"] == "running":
+                attempt["status"] = "interrupted"
+
+    history["status"] = "running"
+    history.pop("error", None)
+
+    return history
+
+
 def positive_count(value):
     return type(value) is int and value > 0
 
@@ -160,6 +210,9 @@ def summarize_campaign(history):
     return {
         "levels_started": len(levels),
         "levels_mastered": sum(level["status"] == "mastered" for level in levels),
+        "levels_completed": sum(
+            level["status"] in ("mastered", "completed") for level in levels
+        ),
         "attempts": len(attempts),
         "terminal_attempts": len(results),
         "victories": len(victories),

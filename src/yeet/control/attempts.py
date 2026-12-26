@@ -81,14 +81,12 @@ def first_shot_parameters(attempts):
     parameters = []
 
     for attempt in attempts:
-        shots = attempt.get("shots", [])
+        report = next(
+            (shot for shot in attempt.get("shots", []) if shot.get("executed") is True),
+            None,
+        )
 
-        if not shots:
-            continue
-
-        report = shots[0]
-
-        if report.get("executed") is not True:
+        if report is None:
             continue
 
         shot = report.get("shot")

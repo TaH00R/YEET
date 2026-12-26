@@ -1,6 +1,7 @@
 import cv2
 import numpy as np
 
+from yeet.world.abilities import BirdAbility
 from yeet.world.geometry import Point
 
 
@@ -14,7 +15,15 @@ def yellow_mask(image):
     )
 
 
-def locate_chuck(reference, image, expected, tolerance=36):
+def locate_colored_bird(
+    reference,
+    image,
+    expected,
+    color_mask,
+    tolerance=36,
+    minimum_area=20,
+    maximum_area=1000,
+):
     height, width = image.shape[:2]
 
     x0 = max(0, round(expected.x - tolerance))
@@ -33,7 +42,7 @@ def locate_chuck(reference, image, expected, tolerance=36):
     motion = (difference.max(axis=2) >= 30).astype(np.uint8) * 255
 
     mask = cv2.bitwise_and(
-        yellow_mask(current),
+        color_mask(current),
         motion,
     )
 
@@ -49,7 +58,7 @@ def locate_chuck(reference, image, expected, tolerance=36):
         w = stats[index, cv2.CC_STAT_WIDTH]
         h = stats[index, cv2.CC_STAT_HEIGHT]
 
-        if not 20 <= area <= 1000:
+        if not minimum_area <= area <= maximum_area:
             continue
 
         if not 0.35 <= w / h <= 3.0:
@@ -125,3 +134,118 @@ def adaptive_tracking_center(history, timestamp, nominal):
         return nominal
 
     return center
+
+
+def blue_mask(image):
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+
+    return cv2.inRange(
+        hsv,
+        np.array([90, 90, 100], dtype=np.uint8),
+        np.array([120, 255, 255], dtype=np.uint8),
+    )
+
+
+def locate_chuck(reference, image, expected, tolerance=36):
+    return locate_colored_bird(
+        reference,
+        image,
+        expected,
+        yellow_mask,
+        tolerance=tolerance,
+    )
+
+
+def locate_blues(reference, image, expected, tolerance=36):
+    return locate_colored_bird(
+        reference,
+        image,
+        expected,
+        blue_mask,
+        tolerance=tolerance,
+        minimum_area=12,
+    )
+
+
+TRACKING_PROFILES = {
+    BirdAbility.EXPLODE: (
+        (0, 0, 12),
+        (179, 100, 65),
+        30,
+        3500,
+    ),
+    BirdAbility.EGG_DROP: (
+        (0, 0, 205),
+        (179, 45, 255),
+        30,
+        3000,
+    ),
+    BirdAbility.BOOMERANG: (
+        (45, 100, 90),
+        (85, 255, 255),
+        20,
+        2200,
+    ),
+    BirdAbility.INFLATE: (
+        (11, 150, 130),
+        (21, 255, 255),
+        12,
+        1000,
+    ),
+    BirdAbility.BUBBLE_LIFT: (
+        (145, 70, 140),
+        (169, 255, 255),
+        16,
+        1500,
+    ),
+}
+
+
+def locate_ability(
+    reference,
+    image,
+    expected,
+    ability,
+    tolerance=36,
+):
+    if ability == BirdAbility.ACCELERATE:
+        return locate_chuck(
+            reference,
+            image,
+            expected,
+            tolerance=tolerance,
+        )
+
+    if ability == BirdAbility.SPLIT:
+        return locate_blues(
+            reference,
+            image,
+            expected,
+            tolerance=tolerance,
+        )
+
+    profile = TRACKING_PROFILES.get(ability)
+
+    if profile is None:
+        return None
+
+    lower, upper, minimum_area, maximum_area = profile
+
+    def mask(image):
+        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+
+        return cv2.inRange(
+            hsv,
+            np.array(lower, dtype=np.uint8),
+            np.array(upper, dtype=np.uint8),
+        )
+
+    return locate_colored_bird(
+        reference,
+        image,
+        expected,
+        mask,
+        tolerance=tolerance,
+        minimum_area=minimum_area,
+        maximum_area=maximum_area,
+    )

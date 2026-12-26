@@ -27,6 +27,7 @@ from yeet.control.coordinates import (
     CoordinateMapper,
     InputCalibration,
     Point,
+    PullbackDelivery,
 )
 from yeet.control.game import GameController
 from yeet.control.launch_recording import execute_launch, record_controlled_launch
@@ -38,16 +39,21 @@ from yeet.control.session import GameSession
 from yeet.control.shot_lifecycle import ShotLifecycle, ShotObservation
 from yeet.control.spatial_inventory import (
     InventoryFrame,
-    loaded_region_matches,
+    confirm_loaded_reference,
     resolve_spatial_inventory,
     retain_loaded_reference,
 )
 from yeet.control.terminal_capture import TerminalCapture
 from yeet.control.timed_mouse import TimedMouseController
 from yeet.control.view_calibration import ViewCalibration
+from yeet.physics.input_quantization import (
+    DeliveredLaunchModel,
+    DeliveredPositionModel,
+)
 from yeet.planning.adaptive import adaptive_plan
+from yeet.planning.evaluation import DEFAULT_EVALUATION_CONFIG
 from yeet.planning.experience import ShotExperience
-from yeet.planning.selected_ability import plan_selected_activation
+from yeet.planning.selected_ability import select_ability_strategy
 from yeet.planning.world_planner import (
     WorldPlanner,
     WorldPlannerConfig,
@@ -57,6 +63,11 @@ from yeet.vision.outcome import OutcomeEvaluator
 from yeet.vision.production import create_production_perception
 from yeet.vision.result_completion import ResultCompletionDetector
 from yeet.vision.result_stability import ResultStabilizer
+from yeet.vision.routed_recovery import (
+    recover_transient_pigs,
+    resolve_loaded_species,
+    stabilize_boxes,
+)
 from yeet.vision.score import ScoreRecognizer
 from yeet.vision.stability import SceneStabilizer
 from yeet.vision.stars import StarRecognizer
@@ -128,13 +139,66 @@ def verify_scene(reference, current):
         raise RuntimeError("Scene changed after planning")
 
 
+def capture_matching_scene(game, reference, attempts=24, interval=0.5):
+    if attempts < 1 or interval < 0:
+        raise ValueError("Invalid scene matching budget")
+
+    for attempt in range(attempts):
+        if attempt:
+            sleep(interval)
+
+        frame = game.capture()
+        state = game.detector.detect(frame).state
+
+        if state.terminal:
+            return None
+
+        if state is not GameState.PLAYING:
+            continue
+
+        try:
+            verify_scene(reference, frame)
+        except RuntimeError:
+            continue
+
+        return frame
+
+    return None
+
+
+def capture_planned_scene(game, window, reference):
+    verify_window(window)
+
+    frame = capture_matching_scene(game, reference)
+
+    if frame is None:
+        raise RuntimeError("Scene changed after planning")
+
+    verify_window(window)
+
+    return frame
+
+
+PIG_CONFIRMATION_SAMPLES = 3
+PIG_CONFIRMATION_INTERVAL = 0.25
+
+
 def estimate_ground(state):
     if state.slingshot is None:
         raise RuntimeError("Slingshot unavailable")
 
+    sling = state.slingshot.bbox
+    right = sling.x + sling.width
+
+    supported = [
+        entity.bbox.y + entity.bbox.height
+        for entity in (*state.pigs, *state.blocks)
+        if entity.bbox.x > right
+    ]
+
     return float(
         min(
-            state.slingshot.bbox.y + state.slingshot.bbox.height,
+            max(sling.y + sling.height, *supported, sling.y),
             state.frame_size.height - 1,
         )
     )
@@ -498,6 +562,15 @@ def prepare_calibrated_scene(
     raise RuntimeError("Unable to restore calibrated gameplay view")
 
 
+def resolve_interrupted_outcome(session, observe, timeout):
+    outcome = session.wait_for_outcome(
+        timeout=timeout,
+        observe=observe,
+    )
+
+    return outcome if outcome.state.terminal else None
+
+
 def evaluate_ability_shadow(
     planner,
     state,
@@ -770,6 +843,7 @@ def main():
         domain=domain,
         config=WorldPlannerConfig(
             min_block_score=args.min_block_score,
+            scale_projectile_mass=True,
         ),
     )
 
@@ -861,6 +935,29 @@ def main():
     if state.loaded_bird is None:
         raise RuntimeError("Loaded bird unavailable")
 
+    pig_samples = []
+
+    for index in range(PIG_CONFIRMATION_SAMPLES):
+        sleep(PIG_CONFIRMATION_INTERVAL)
+        image = capture_planned_scene(session.game, window, frame)
+
+        pig_samples.append(analyze(perception_engine, image, frame_id=70 + index))
+
+    detected_pigs = len(state.pigs)
+    detected_species = state.loaded_bird.species
+    state = resolve_loaded_species(state, pig_samples)
+
+    if state.loaded_bird.species is not detected_species:
+        print(
+            f"Loaded bird corrected: {detected_species.value} -> "
+            f"{state.loaded_bird.species.value}"
+        )
+
+    state = stabilize_boxes(state, pig_samples)
+    state = recover_transient_pigs(state, pig_samples)
+
+    print(f"Pig confirmation: {detected_pigs} -> {len(state.pigs)}")
+
     ground_y = estimate_ground(state)
 
     canonical = normalize_world(
@@ -869,6 +966,18 @@ def main():
     )
 
     planning_state = canonical.state
+
+    delivery = PullbackDelivery(
+        mouse.mapper,
+        Point(state.slingshot.anchor.x, state.slingshot.anchor.y),
+        canonical.scale,
+    )
+
+    launch_model = DeliveredLaunchModel(launch_model, delivery)
+    position_model = DeliveredPositionModel(position_model, delivery)
+
+    planner.launch_model = launch_model
+    planner.position_model = position_model
 
     opening = None
 
@@ -1060,6 +1169,35 @@ def main():
 
         dynamic_report["selected_candidate"] = best.candidate.candidate_id
 
+    ability_mode = environ.get(
+        "YEET_ABILITY_MODE",
+        "standard",
+    )
+
+    selected_ability = None
+    activation_intent = None
+    ordinary_selected = best
+
+    if ability_mode == "experimental" and not args.record_flight:
+        best, selected_ability, activation_intent = select_ability_strategy(
+            planner,
+            planning_state,
+            result,
+            best,
+            profile_verified=(environ.get("YEET_STANDARD_ABILITIES", "0") == "1"),
+            allow_alternative=(
+                args.shot_rank == 0
+                and dynamic_mode != "select"
+                and (
+                    not experiences
+                    or best.reward < DEFAULT_EVALUATION_CONFIG.pig_reward
+                )
+            ),
+        )
+
+    if isinstance(dynamic_report, dict):
+        dynamic_report["executed_candidate"] = best.candidate.candidate_id
+
     shot = best.candidate
 
     anchor = Point(
@@ -1131,6 +1269,7 @@ def main():
         "considered_blocks": len(result.considered_blocks),
         "planning_ms": planning_ms,
         "executed": False,
+        "launch_started": False,
         "adaptive": bool(experiences),
         "experience_count": len(experiences),
         "level_result": None,
@@ -1147,36 +1286,42 @@ def main():
         },
     }
 
-    ability_mode = environ.get(
-        "YEET_ABILITY_MODE",
-        "standard",
-    )
-
-    selected_ability = None
-    activation_intent = None
-
     if ability_mode == "experimental":
-        print("\n========== EXPERIMENTAL ABILITY PLANNING ==========")
-
-        if not args.record_flight:
-            selected_ability, activation_intent = plan_selected_activation(
-                planner,
-                planning_state,
-                result,
-                best,
-                profile_verified=(environ.get("YEET_STANDARD_ABILITIES", "0") == "1"),
-            )
+        print("\\n========== EXPERIMENTAL ABILITY PLANNING ==========")
 
         report["ability_execution"] = {
             "status": (
                 "planned" if activation_intent is not None else "ordinary_fallback"
+            ),
+            "ability": (
+                activation_intent.ability.value
+                if activation_intent is not None
+                else None
             ),
             "activation_time": (
                 activation_intent.activation_time
                 if activation_intent is not None
                 else None
             ),
-            "ordinary_launch_preserved": True,
+            "ordinary_launch_preserved": (
+                best.candidate.candidate_id == ordinary_selected.candidate.candidate_id
+            ),
+            "ordinary_candidate": ordinary_selected.candidate.candidate_id,
+            "selected_candidate": best.candidate.candidate_id,
+            "ordinary_utility": ordinary_selected.utility,
+            "ability_utility": (
+                selected_ability.search.best.score
+                if selected_ability is not None
+                else None
+            ),
+            "ability_reward": (
+                selected_ability.search.best.evaluation.reward
+                if selected_ability is not None
+                else None
+            ),
+            "ability_gain": (
+                selected_ability.search.gain if selected_ability is not None else None
+            ),
             "activation_input_sent": False,
             "activation_effect_verified": False,
         }
@@ -1230,12 +1375,7 @@ def main():
     retained_loaded_samples = 0
 
     for inventory_index in range(11):
-        inventory_frame = session.game.capture()
-
-        if session.game.detector.detect(inventory_frame).state is not GameState.PLAYING:
-            raise RuntimeError("Game state changed during inventory confirmation")
-
-        verify_scene(frame, inventory_frame)
+        inventory_frame = capture_planned_scene(session.game, window, frame)
 
         inventory_state = analyze(
             perception_engine,
@@ -1354,35 +1494,33 @@ def main():
 
     print("\n========== PRE-LAUNCH VALIDATION ==========")
 
-    verify_window(window)
-
-    current = session.game.capture()
-
-    detection = session.game.detector.detect(current)
-
-    if detection.state is not GameState.PLAYING:
-        raise RuntimeError("Game is no longer playing")
-
-    verify_scene(frame, current)
+    capture_planned_scene(session.game, window, frame)
 
     verify_cursor(mouse, release)
     verify_cursor(mouse, anchor)
 
-    verify_window(window)
+    current = capture_planned_scene(session.game, window, frame)
 
-    current = session.game.capture()
+    if retained_loaded_samples:
 
-    if session.game.detector.detect(current).state is not GameState.PLAYING:
-        raise RuntimeError("Game state changed before launch")
+        def capture_verified():
+            return capture_planned_scene(session.game, window, frame)
 
-    verify_scene(frame, current)
+        current = confirm_loaded_reference(
+            frame,
+            current,
+            initial_frames[0],
+            capture_verified,
+            lambda image: InventoryFrame.from_state(
+                analyze(perception_engine, image, frame_id=60),
+                check_blocks=False,
+            ),
+        )
 
-    if retained_loaded_samples and not loaded_region_matches(
-        frame,
-        current,
-        initial_frames[0].loaded_box,
-    ):
-        raise RuntimeError("Retained loaded bird appearance changed before launch")
+        if current is None:
+            raise RuntimeError("Retained loaded bird appearance changed before launch")
+
+        verify_window(window)
 
     launch_reference = current.copy()
     loaded_bbox = initial_agreement.loaded_box
@@ -1396,6 +1534,7 @@ def main():
         int(loaded_bbox.height),
     )
     lifecycle.begin_release(perf_counter())
+    report["launch_started"] = True
     report["shot_lifecycle"] = asdict(lifecycle.snapshot())
     save_report()
 
@@ -1508,9 +1647,11 @@ def main():
 
     print("\n========== POST-SHOT OBSERVATION ==========")
 
+    terminal_capture = TerminalCapture(session.game)
+
     try:
         settled = session.stabilizer.wait(
-            session.game.capture,
+            terminal_capture.capture,
             timeout=args.settle_timeout,
         )
 
@@ -1519,7 +1660,7 @@ def main():
         report["settled"] = True
 
     except TimeoutError:
-        after = session.game.capture()
+        after = terminal_capture.capture()
 
         report["settled"] = False
 
@@ -1541,16 +1682,21 @@ def main():
 
     else:
         try:
+            final_bird = initial_bird_count == 1
+
+            if final_bird:
+                print("Final bird released; waiting for terminal outcome")
+
             outcome = session.wait_for_outcome(
                 timeout=args.outcome_timeout,
                 transition_seen=(detection.state is GameState.TRANSITION),
+                require_terminal=final_bird,
+                observe=(terminal_capture.detect_state if final_bird else None),
             )
 
             report["outcome_state"] = outcome.state.value
 
             print(f"Resolved outcome: {outcome.state.value}")
-
-            terminal_capture = TerminalCapture(session.game)
 
             if outcome.state is GameState.PLAYING:
                 try:
@@ -1598,18 +1744,12 @@ def main():
                     scene_consistent = True
 
                     for observation_index in range(9):
-                        observation_frame = session.game.capture()
+                        observation_frame = capture_matching_scene(
+                            session.game,
+                            recovered.frame,
+                        )
 
-                        if (
-                            session.game.detector.detect(observation_frame).state
-                            is not GameState.PLAYING
-                        ):
-                            scene_consistent = False
-                            break
-
-                        try:
-                            verify_scene(recovered.frame, observation_frame)
-                        except RuntimeError:
+                        if observation_frame is None:
                             scene_consistent = False
                             break
 
@@ -1627,6 +1767,7 @@ def main():
 
                         agreement = resolve_spatial_inventory(
                             tuple(samples),
+                            require_block_consensus=False,
                         )
 
                         fused = agreement.observation
@@ -1645,6 +1786,10 @@ def main():
                             break
 
                         sleep(0.08)
+
+                    report["post_shot_inventory_frames"] = [
+                        asdict(sample) for sample in samples
+                    ]
 
                     inventory = agreement.observation if scene_consistent else None
 
@@ -1741,6 +1886,7 @@ def main():
                     )
 
                     report["post_shot_consensus"] = {
+                        "inventory_frames": [asdict(sample) for sample in samples],
                         "stable": inventory is not None and confirmed_pigs is not None,
                         "samples": agreement.samples,
                         "confidence": agreement.confidence,
@@ -1796,21 +1942,18 @@ def main():
                     save_report()
 
                 except (RuntimeError, TimeoutError):
-                    latest = session.game.detect_state()
+                    resolved = resolve_interrupted_outcome(
+                        session,
+                        terminal_capture.detect_state,
+                        args.outcome_timeout,
+                    )
 
-                    if (
-                        latest.state is not GameState.TRANSITION
-                        and not latest.state.terminal
-                    ):
+                    if resolved is None:
                         raise
 
                     print("Late terminal outcome detected")
 
-                    outcome = session.wait_for_outcome(
-                        timeout=args.outcome_timeout,
-                        transition_seen=True,
-                        observe=terminal_capture.detect_state,
-                    )
+                    outcome = resolved
 
                     report["outcome_state"] = outcome.state.value
 

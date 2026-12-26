@@ -26,6 +26,7 @@ class ActivationPolicyConfig:
     timing_tolerance: float = 0.035
     maximum_observation_age: float = 0.080
     collision_margin: float = 0.030
+    allow_early_activation: bool = False
 
     def __post_init__(self):
         for value in (
@@ -257,7 +258,15 @@ class ActivationGate:
                 "stale_observation",
             )
 
-        if elapsed < self.intent.activation_time:
+        earliest = self.intent.activation_time
+
+        if self.config.allow_early_activation:
+            earliest = max(
+                0.0,
+                earliest - (self.config.timing_tolerance - uncertainty),
+            )
+
+        if elapsed < earliest:
             return result(
                 ActivationDecision.WAIT,
                 "activation_not_due",

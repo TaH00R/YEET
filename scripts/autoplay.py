@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 import subprocess
 import sys
 from dataclasses import asdict
@@ -12,8 +13,13 @@ from yeet.control.attempts import (
     AttemptDecision,
     first_shot_parameters,
 )
+from yeet.control.input_daemon import verify_input_daemon
 from yeet.control.mastery import (
+    completed_levels,
     positive_count,
+    reaches_target,
+    refused_before_launch,
+    restore_campaign,
     same_opening,
     summarize_campaign,
     validate_opening,
@@ -26,6 +32,24 @@ from yeet.vision.result_completion import ResultCompletionDetector
 from yeet.vision.score import ScoreRecognizer
 from yeet.vision.stars import StarRecognizer
 from yeet.vision.state import GameState
+
+MAX_SHOT_RETRIES = 2
+
+PROFILES = {
+    "full": {
+        "YEET_REFINED_PERCEPTION": "1",
+        "YEET_ROUTED_PERCEPTION": "1",
+        "YEET_STANDARD_ABILITIES": "1",
+        "YEET_ABILITY_MODE": "experimental",
+    },
+    "environment": {},
+}
+
+
+def worker_failure(stderr):
+    lines = [line.strip() for line in (stderr or "").splitlines() if line.strip()]
+
+    return lines[-1] if lines else None
 
 
 class AutonomousAgent:
@@ -67,6 +91,21 @@ class AutonomousAgent:
 
         self.root = args.output
 
+        self.target_stars = getattr(args, "target_stars", 3)
+        self.previous_elapsed = 0.0
+        self.started = perf_counter()
+
+        if getattr(args, "resume", False):
+            self.history = restore_campaign(
+                json.loads((self.root / "history.json").read_text(encoding="utf-8"))
+            )
+            self.previous_elapsed = self.history["elapsed_seconds"]
+            self.history["requested_levels"] = args.levels
+            self.history["target_stars"] = self.target_stars
+            self.save_history()
+
+            return
+
         self.root.mkdir(
             parents=True,
             exist_ok=False,
@@ -79,15 +118,16 @@ class AutonomousAgent:
             "requested_levels": args.levels,
             "max_attempts": args.max_attempts,
             "max_shots": args.max_shots,
+            "target_stars": self.target_stars,
             "levels": [],
         }
-
-        self.started = perf_counter()
 
         self.save_history()
 
     def save_history(self):
-        self.history["elapsed_seconds"] = perf_counter() - self.started
+        self.history["elapsed_seconds"] = (
+            self.previous_elapsed + perf_counter() - self.started
+        )
         self.history["metrics"] = summarize_campaign(self.history)
 
         temporary = self.root / "history.tmp"
@@ -109,12 +149,13 @@ class AutonomousAgent:
         experiences=(),
         expected_birds=None,
         opening_guard=None,
+        retry=0,
     ):
         output = (
             self.root
             / f"level_{level_index:03d}"
             / f"attempt_{attempt_index:03d}"
-            / f"shot_{shot_index:03d}"
+            / (f"shot_{shot_index:03d}" + (f"_retry_{retry}" if retry else ""))
         )
 
         command = [
@@ -217,14 +258,20 @@ class AutonomousAgent:
         completed = subprocess.run(
             command,
             check=False,
+            env={**PROFILES[self.args.profile], **os.environ},
+            stderr=subprocess.PIPE,
+            text=True,
         )
+
+        if completed.stderr:
+            print(completed.stderr, file=sys.stderr, end="", flush=True)
 
         path = output / "report.json"
 
         if path.exists():
             report = json.loads(path.read_text(encoding="utf-8"))
         else:
-            report = {}
+            report = {"executed": False, "launch_started": False}
 
         report["worker_seconds"] = perf_counter() - started
         report["worker_exit_code"] = completed.returncode
@@ -232,6 +279,7 @@ class AutonomousAgent:
 
         if completed.returncode != 0:
             report["worker_error"] = True
+            report["worker_failure"] = worker_failure(completed.stderr)
 
         return report
 
@@ -266,7 +314,13 @@ class AutonomousAgent:
         if current.state is not state:
             raise RuntimeError("Terminal state changed")
 
-        if current.action is not action:
+        satisfied = state is GameState.VICTORY and reaches_target(
+            current.to_dict(), self.target_stars
+        )
+
+        expected_action = OutcomeAction.ADVANCE if satisfied else current.action
+
+        if expected_action is not action:
             raise RuntimeError("Navigation decision changed")
 
         if current.stars != result["stars"]:
@@ -278,7 +332,7 @@ class AutonomousAgent:
         navigator.navigate(
             action,
             expected_state=state,
-            mastered=current.mastered,
+            mastered=current.mastered or satisfied,
         )
 
     def run_attempt(
@@ -325,17 +379,25 @@ class AutonomousAgent:
             1,
             self.args.max_shots + 1,
         ):
-            report = self.run_shot(
-                level_index,
-                attempt_index,
-                shot_index,
-                excluded if shot_index == 1 else (),
-                experiences if shot_index == 1 else (),
-                expected_birds=expected_birds,
-                opening_guard=guard if shot_index == 1 else None,
-            )
+            for retry in range(MAX_SHOT_RETRIES + 1):
+                report = self.run_shot(
+                    level_index,
+                    attempt_index,
+                    shot_index,
+                    excluded if shot_index == 1 else (),
+                    experiences if shot_index == 1 else (),
+                    expected_birds=expected_birds,
+                    opening_guard=guard if shot_index == 1 else None,
+                    **({"retry": retry} if retry else {}),
+                )
 
-            attempt["shots"].append(report)
+                attempt["shots"].append(report)
+
+                if retry == MAX_SHOT_RETRIES or not refused_before_launch(report):
+                    break
+
+                print(f"Refused before launch: {report.get('worker_failure')}")
+                self.save_history()
 
             if shot_index == 1 and not report.get("worker_error"):
                 scene = report.get("opening_scene")
@@ -400,25 +462,39 @@ class AutonomousAgent:
 
         return AttemptDecision.STOP, None
 
-    def run_level(self, level_index):
-        level = {
-            "index": level_index,
-            "status": "running",
-            "attempts": [],
-            "best_score": None,
-            "best_stars": 0,
-            "opening_scene": None,
-            "initial_birds": None,
-        }
+    def open_level(self, level_index):
+        levels = self.history["levels"]
 
-        self.history["levels"].append(level)
+        if len(levels) >= level_index:
+            level = levels[level_index - 1]
+            level["status"] = "running"
+
+            print(f"Resuming level {level_index}: {len(level['attempts'])} attempts")
+
+        else:
+            level = {
+                "index": level_index,
+                "status": "running",
+                "attempts": [],
+                "best_score": None,
+                "best_stars": 0,
+                "opening_scene": None,
+                "initial_birds": None,
+            }
+
+            levels.append(level)
 
         self.save_history()
 
-        for attempt_index in range(
-            1,
-            self.args.max_attempts + 1,
-        ):
+        return level
+
+    def run_level(self, level_index):
+        level = self.open_level(level_index)
+
+        first_attempt = len(level["attempts"]) + 1
+        last_attempt = first_attempt + self.args.max_attempts - 1
+
+        for attempt_index in range(first_attempt, last_attempt + 1):
             decision, report = self.run_attempt(
                 level_index,
                 attempt_index,
@@ -453,8 +529,12 @@ class AutonomousAgent:
 
             self.save_history()
 
-            if decision is AttemptDecision.MASTERED:
-                level["status"] = "mastered"
+            if decision is not AttemptDecision.STOP and reaches_target(
+                result, self.target_stars
+            ):
+                level["status"] = (
+                    "mastered" if decision is AttemptDecision.MASTERED else "completed"
+                )
 
                 self.save_history()
 
@@ -467,7 +547,7 @@ class AutonomousAgent:
 
                 return None
 
-            if attempt_index == self.args.max_attempts:
+            if attempt_index == last_attempt:
                 level["status"] = "attempt_budget_exhausted"
 
                 self.save_history()
@@ -481,9 +561,19 @@ class AutonomousAgent:
 
         return None
 
+    def interrupt(self):
+        for level in self.history["levels"]:
+            for attempt in level["attempts"]:
+                if attempt["status"] == "running":
+                    attempt["status"] = "interrupted"
+
+        self.history["status"] = "interrupted"
+
+        self.save_history()
+
     def run(self):
         for level_index in range(
-            1,
+            completed_levels(self.history) + 1,
             self.args.levels + 1,
         ):
             report = self.run_level(level_index)
@@ -509,30 +599,58 @@ class AutonomousAgent:
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(
+        description="Play consecutive Angry Birds levels, retrying each one until "
+        "the target star rating or the attempt budget is reached."
+    )
 
     parser.add_argument(
         "--output",
         type=Path,
         required=True,
+        help="Campaign directory holding history.json and every shot report",
+    )
+
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="Continue the campaign in --output from a freshly opened level",
+    )
+
+    parser.add_argument(
+        "--target-stars",
+        type=int,
+        choices=(1, 2, 3),
+        default=3,
+        help="Advance once a level is won with at least this many stars",
+    )
+
+    parser.add_argument(
+        "--profile",
+        choices=tuple(PROFILES),
+        default="full",
+        help="Perception and ability defaults; YEET_* variables take precedence",
     )
 
     parser.add_argument(
         "--levels",
         type=int,
         default=1,
+        help="Total levels in the campaign, including resumed ones",
     )
 
     parser.add_argument(
         "--max-attempts",
         type=int,
         default=10,
+        help="New attempts allowed per level in this session",
     )
 
     parser.add_argument(
         "--max-shots",
         type=int,
         default=8,
+        help="Shots allowed per attempt",
     )
 
     parser.add_argument(
@@ -625,15 +743,31 @@ def main():
     ):
         parser.error("Gameplay budgets must be positive")
 
+    history_exists = (args.output / "history.json").exists()
+
+    if args.resume and not history_exists:
+        parser.error("No campaign to resume in the output directory")
+
+    if args.resume and args.seed_history:
+        parser.error("A resumed campaign already carries its own history")
+
+    if not args.resume and args.output.exists():
+        parser.error("Output directory already exists; use --resume to continue it")
+
+    try:
+        verify_input_daemon()
+    except RuntimeError as error:
+        parser.error(str(error))
+
     agent = AutonomousAgent(args)
 
     try:
         completed = agent.run()
 
     except KeyboardInterrupt:
-        agent.history["status"] = "interrupted"
-        agent.save_history()
-        raise
+        agent.interrupt()
+        print("\nInterrupted. Reopen the level and use --resume to continue.")
+        raise SystemExit(130) from None
 
     except Exception as error:
         agent.history["status"] = "error"

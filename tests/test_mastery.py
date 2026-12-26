@@ -8,6 +8,7 @@ import pytest
 from yeet.control.attempts import AttemptDecision
 from yeet.control.mastery import (
     latency_summary,
+    reaches_target,
     same_opening,
     summarize_campaign,
     validate_opening,
@@ -399,3 +400,146 @@ def test_last_requested_level_does_not_advance(agent):
     assert agent.run()
 
     agent.navigate.assert_not_called()
+
+
+def resumed(agent, module_args):
+    args = SimpleNamespace(**{**vars(agent.args), "resume": True, **module_args})
+    instance = type(agent)(args)
+    instance.run_shot = Mock()
+    instance.navigate = Mock()
+
+    return instance
+
+
+def test_target_stars_advance_without_mastery(agent):
+    agent.target_stars = 2
+    agent.run_shot.side_effect = [
+        terminal(1, opening=scene()),
+        terminal(2, opening=scene()),
+        terminal(3, opening=scene(300)),
+    ]
+
+    assert agent.run()
+
+    assert [level["status"] for level in agent.history["levels"]] == [
+        "completed",
+        "mastered",
+    ]
+    assert agent.history["metrics"]["levels_mastered"] == 1
+    assert agent.history["metrics"]["levels_completed"] == 2
+
+
+def test_resume_continues_level_with_its_history(agent):
+    agent.run_shot.side_effect = [
+        terminal(2, opening=scene()),
+        KeyboardInterrupt,
+    ]
+
+    with pytest.raises(KeyboardInterrupt):
+        agent.run()
+
+    agent.interrupt()
+
+    second = resumed(agent, {"max_attempts": 1})
+    second.run_shot.side_effect = [
+        terminal(3, opening=scene(101)),
+        terminal(3, opening=scene(300)),
+    ]
+
+    assert second.run()
+
+    first_call = second.run_shot.call_args_list[0]
+
+    assert first_call.args[:2] == (1, 3)
+    assert first_call.args[3] == ((60.0, 30.0),)
+    assert len(first_call.args[4]) == 1
+
+    statuses = [a["status"] for a in second.history["levels"][0]["attempts"]]
+
+    assert statuses == ["retry", "interrupted", "mastered"]
+
+
+def test_resume_skips_completed_levels(agent):
+    agent.run_shot.side_effect = [
+        terminal(3, opening=scene()),
+        {"worker_error": True, "worker_exit_code": 1},
+    ]
+
+    assert not agent.run()
+
+    second = resumed(agent, {})
+    second.run_shot.return_value = terminal(3, opening=scene(300))
+
+    assert second.run()
+    second.run_shot.assert_called_once()
+    assert second.run_shot.call_args.args[0] == 2
+
+
+def test_resume_rejects_a_different_level(agent):
+    agent.args.levels = 1
+    agent.args.max_attempts = 1
+    agent.run_shot.return_value = terminal(1, opening=scene())
+
+    assert not agent.run()
+
+    second = resumed(agent, {})
+    second.run_shot.return_value = terminal(3, opening=scene(300))
+
+    assert not second.run()
+    assert second.history["levels"][0]["status"] == "unresolved"
+
+
+@pytest.mark.parametrize("stars", [None, 0, 1])
+def test_target_not_reached(stars):
+    result = {"state": "victory", "complete": True, "stars": stars}
+
+    assert not reaches_target(result, 2)
+
+
+def test_defeat_never_reaches_target():
+    assert not reaches_target({"state": "defeat", "complete": True, "stars": 3}, 1)
+
+
+def refused(**changes):
+    return {
+        "executed": False,
+        "launch_started": False,
+        "worker_error": True,
+        "worker_exit_code": 1,
+        "worker_failure": "RuntimeError: Initial bird inventory remains uncertain",
+        **changes,
+    }
+
+
+def test_refusal_before_launch_is_retried(agent):
+    agent.args.levels = 1
+    agent.run_shot.side_effect = [refused(), terminal(3, opening=scene())]
+
+    assert agent.run()
+    assert agent.run_shot.call_args.kwargs["retry"] == 1
+    assert agent.history["metrics"]["shots_executed"] == 1
+
+
+def test_refusals_are_bounded(agent):
+    agent.args.levels = 1
+    agent.run_shot.return_value = refused()
+
+    assert not agent.run()
+    assert agent.run_shot.call_count == 3
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        refused(launch_started=True),
+        refused(executed=True),
+        refused(worker_failure="RuntimeError: Angry Birds window is not focused"),
+        {"worker_error": True},
+    ],
+)
+def test_uncertain_launch_is_never_retried(agent, report):
+    agent.args.levels = 1
+    agent.run_shot.return_value = report
+
+    assert not agent.run()
+    agent.run_shot.assert_called_once()

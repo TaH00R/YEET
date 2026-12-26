@@ -25,6 +25,8 @@ class GameSession:
         poll_interval: float = 0.2,
         transition_seen: bool = False,
         observe: Callable[[], StateDetection] | None = None,
+        *,
+        require_terminal: bool = False,
     ) -> StateDetection:
         if not isfinite(timeout) or timeout <= 0:
             raise ValueError("Invalid outcome timeout")
@@ -44,9 +46,19 @@ class GameSession:
             if state is GameState.TRANSITION:
                 transition_seen = True
 
-            if not transition_seen and state in (
-                GameState.PLAYING,
-                GameState.PAUSED,
+            if require_terminal and state is GameState.PAUSED:
+                self.game.ensure_playing(
+                    timeout=max(poll_interval, deadline - monotonic()),
+                )
+
+            if (
+                not require_terminal
+                and not transition_seen
+                and state
+                in (
+                    GameState.PLAYING,
+                    GameState.PAUSED,
+                )
             ):
                 return detection
 

@@ -12,9 +12,10 @@ from yeet.control.ability_activation import (
     ActivationObservation,
     ActivationPolicyConfig,
 )
+from yeet.control.ability_effects import verify_dash_effect, verify_split_effect
 from yeet.control.chuck_tracking import (
     adaptive_tracking_center,
-    locate_chuck,
+    locate_ability,
     screen_prediction,
 )
 from yeet.control.coordinates import Point
@@ -38,6 +39,7 @@ def execute_chuck_activation(
 ):
     config = ActivationPolicyConfig(
         maximum_observation_age=0.120,
+        allow_early_activation=True,
     )
 
     gate = ActivationGate(
@@ -55,6 +57,16 @@ def execute_chuck_activation(
                 intent.activation_time + config.timing_tolerance,
             )
             - release.uncertainty_ms / 1000
+        )
+        * 1e9
+    )
+
+    earliest_ns = release.timestamp_ns + round(
+        max(
+            0.0,
+            intent.activation_time
+            - config.timing_tolerance
+            + release.uncertainty_ms / 1000,
         )
         * 1e9
     )
@@ -98,10 +110,8 @@ def execute_chuck_activation(
                     expected,
                 )
 
-                located = locate_chuck(
-                    reference,
-                    image,
-                    center,
+                located = locate_ability(
+                    reference, image, center, ability=intent.ability
                 )
 
                 confirmed = False
@@ -220,11 +230,11 @@ def execute_chuck_activation(
                 reason = "tracker_stopped"
                 break
 
-            if now < target_ns:
+            if now < earliest_ns:
                 sleep(
                     min(
                         0.002,
-                        (target_ns - now) / 1e9,
+                        (earliest_ns - now) / 1e9,
                     )
                 )
                 continue
@@ -321,9 +331,34 @@ def execute_chuck_activation(
 
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 
+    evidence = {
+        "verified": False,
+        "reason": "effect_verification_unavailable",
+    }
+
+    if sent:
+        interval = [(value - release.timestamp_ns) / 1e9 for value in press_interval]
+
+        if intent.ability.value == "split":
+            evidence = verify_split_effect(
+                [image for _, image in frames],
+                samples,
+                camera_scale,
+                interval,
+            )
+        elif intent.ability.value == "accelerate":
+            evidence = verify_dash_effect(samples, interval)
+
     return {
         "activation_input_sent": sent,
-        "activation_effect_verified": False,
+        "activation_effect_verified": evidence["verified"],
+        "ability_effect_evidence": evidence,
+        "activation_timing_verified": (
+            press_interval is not None
+            and press_interval[0] >= earliest_ns
+            and press_interval[1] <= deadline_ns
+        ),
+        "activation_window_ms": ((deadline_ns - earliest_ns) / 1e6),
         "reason": reason,
         "tracker_error": tracker_error,
         "activation_error_ms": (
